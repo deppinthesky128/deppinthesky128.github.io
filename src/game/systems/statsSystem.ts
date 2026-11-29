@@ -1,0 +1,576 @@
+import { COMBAT_STYLES } from '../data/combatStylesData';
+import { ITEMS, RARITY_META } from '../data/items';
+import { ELEMENTS, getRealmByIndex } from '../data/realms';
+import { PETS, SECTS, TECHNIQUES } from '../data/techniques';
+import { BaseAttributes, CombatStyleId, DerivedStats, ElementType, GameState } from '../types';
+import { getSpiritRootCultivationBonus, getSpiritRootElementBonus } from './elementSystem';
+import { isModEnabled, isTechniqueActive } from './modSystem';
+import { getTalentStatBonuses } from './talentsSystem';
+import { getKunpengActiveBonuses, isBeihaiWaterMap } from './tenFiendsSystem';
+import { evaluateActiveUpperSynergies } from './upperRealmSystem';
+import { evaluateNineHeavensBonuses } from './nineHeavensSystem';
+import { evaluateExoticRealmBonuses } from './exoticRealmSystem';
+import { evaluateBorderWarBonuses } from './borderWarSystem';
+import { evaluateImmortalDomainBonuses } from './immortalDomainSystem';
+import { evaluateSeaOfRealmsBonuses } from './seaVoyageSystem';
+import { evaluateUltimateAncientLandBonuses } from './ultimateAncientLandSystem';
+import { evaluateAboveHeavensBonuses } from './aboveHeavensSystem';
+
+export const MIN_SINGLE_BASE_ATTRIBUTE = 1;
+export const MAX_SINGLE_BASE_ATTRIBUTE = 100_000_000;
+export const MAX_UNSPENT_ATTR_POINTS = 100_000_000;
+
+export const VALID_BASE_ATTRIBUTES: readonly (keyof BaseAttributes)[] = [
+  'strength',
+  'constitution',
+  'agility',
+  'boneRoot',
+  'comprehension',
+];
+
+/**
+ * Returns the quick-allocation increments to display for each base attribute:
+ * - Always shows +1 (disabled when < 1)
+ * - >= 5: +5
+ * - > 1,000: +100
+ * - > 10,000: +1,000
+ * - > 100,000: +10,000
+ */
+export function getAttributeAllocateIncrements(unspentAttrPoints: number): number[] {
+  const safePoints =
+    typeof unspentAttrPoints === 'number' && Number.isFinite(unspentAttrPoints)
+      ? Math.max(0, Math.floor(unspentAttrPoints))
+      : 0;
+  const increments: number[] = [1];
+  if (safePoints >= 5) increments.push(5);
+  if (safePoints > 1000) increments.push(100);
+  if (safePoints > 10000) increments.push(1000);
+  if (safePoints > 100000) increments.push(10000);
+  return increments;
+}
+
+export function clampSafeAttributeValue(value: unknown, fallback = 5): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  if (floored < MIN_SINGLE_BASE_ATTRIBUTE) return MIN_SINGLE_BASE_ATTRIBUTE;
+  if (floored > MAX_SINGLE_BASE_ATTRIBUTE) return MAX_SINGLE_BASE_ATTRIBUTE;
+  return floored;
+}
+
+export function clampSafeUnspentPoints(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  const floored = Math.floor(value);
+  if (floored < 0) return 0;
+  if (floored > MAX_UNSPENT_ATTR_POINTS) return MAX_UNSPENT_ATTR_POINTS;
+  return floored;
+}
+
+export function sanitizePlayerAttributes(state: GameState): void {
+  state.unspentAttrPoints = clampSafeUnspentPoints(state.unspentAttrPoints);
+  if (!state.baseAttributes || typeof state.baseAttributes !== 'object') {
+    state.baseAttributes = {
+      strength: 5,
+      constitution: 5,
+      agility: 5,
+      boneRoot: 5,
+      comprehension: 5,
+    };
+    return;
+  }
+  for (const key of VALID_BASE_ATTRIBUTES) {
+    state.baseAttributes[key] = clampSafeAttributeValue(state.baseAttributes[key], 5);
+  }
+}
+
+export function grantUnspentAttrPoints(state: GameState, delta: number): number {
+  const current = clampSafeUnspentPoints(state.unspentAttrPoints);
+  if (typeof delta !== 'number' || !Number.isFinite(delta) || delta <= 0) {
+    state.unspentAttrPoints = current;
+    return 0;
+  }
+  const safeDelta = Math.floor(delta);
+  const next = Math.min(MAX_UNSPENT_ATTR_POINTS, current + safeDelta);
+  const actualGranted = Math.max(0, next - current);
+  state.unspentAttrPoints = next;
+  return actualGranted;
+}
+
+export function computeDerivedStats(state: GameState): DerivedStats {
+  const realm = getRealmByIndex(state.realmIndex);
+
+  const attrs: BaseAttributes = {
+    strength: clampSafeAttributeValue(state.baseAttributes.strength, 5),
+    constitution: clampSafeAttributeValue(state.baseAttributes.constitution, 5),
+    agility: clampSafeAttributeValue(state.baseAttributes.agility, 5),
+    boneRoot: clampSafeAttributeValue(state.baseAttributes.boneRoot, 5),
+    comprehension: clampSafeAttributeValue(state.baseAttributes.comprehension, 5),
+  };
+
+  let bonusHp = realm.bonuses.hp;
+  let bonusQi = realm.bonuses.qi;
+  let bonusAtk = realm.bonuses.atk;
+  let bonusDef = realm.bonuses.def;
+  let bonusCritRate = 0.05;
+  let bonusCritDmg = 1.5;
+  let bonusHitRate = 0.9;
+  let bonusDodgeRate = 0.04;
+  let bonusAttackSpeed = 0.85;
+  let cultivationMult = realm.bonuses.cultivationMult;
+
+  // Stage 6 combat build & style specialized stats
+  let swordQiDmg = 0;
+  let comboRate = 0;
+  let armorPen = 0;
+  let executeDmg = 0;
+  let dmgReduction = 0;
+  let counterDmg = 0;
+  let moveSpeed = 100;
+  let qiRegen = 2.5;
+  let spellCrit = 0;
+  let elementPen = 0;
+  let styleElementDmgPct = 0;
+
+  const elementDmg: Record<ElementType, number> = {
+    metal: 0,
+    wood: 0,
+    water: 0,
+    fire: 0,
+    earth: 0,
+  };
+  const elementRes: Record<ElementType, number> = {
+    metal: 0,
+    wood: 0,
+    water: 0,
+    fire: 0,
+    earth: 0,
+  };
+
+  // 1. Equipment base stats (scaled by rarity + enhance) & random affixes
+  //    Architecture Spec Rule V: When Mod is OFF, exclude Mod-exclusive equipment from active stats without deleting it.
+  for (const eq of Object.values(state.equipment)) {
+    if (!eq) continue;
+    const def = ITEMS[eq.itemId];
+    if (!def?.baseStats) continue;
+    if (def.modId && !isModEnabled(state, def.modId)) continue;
+
+    const rarityMult = RARITY_META[eq.rarity]?.statMult ?? 1;
+    const enhMult = 1 + (eq.enhanceLevel ?? 0) * 0.1;
+    const mult = rarityMult * enhMult;
+    const bs = def.baseStats;
+
+    if (bs.atk) bonusAtk += Math.round(bs.atk * mult);
+    if (bs.def) bonusDef += Math.round(bs.def * mult);
+    if (bs.maxHp) bonusHp += Math.round(bs.maxHp * mult);
+    if (bs.maxQi) bonusQi += Math.round(bs.maxQi * mult);
+    if (bs.critRate) bonusCritRate += bs.critRate;
+    if (bs.attackSpeed) bonusAttackSpeed += bs.attackSpeed;
+    if (bs.dodgeRate) bonusDodgeRate += bs.dodgeRate;
+    if (bs.strength) attrs.strength += Math.round(bs.strength * mult);
+    if (bs.constitution) attrs.constitution += Math.round(bs.constitution * mult);
+    if (bs.agility) attrs.agility += Math.round(bs.agility * mult);
+    if (bs.boneRoot) attrs.boneRoot += Math.round(bs.boneRoot * mult);
+    if (bs.comprehension) attrs.comprehension += Math.round(bs.comprehension * mult);
+    if (bs.element && bs.elementDmg) {
+      elementDmg[bs.element] += Math.round(bs.elementDmg * mult);
+    }
+    if (bs.swordQiDmg) swordQiDmg += Math.round(bs.swordQiDmg * mult);
+    if (bs.comboRate) comboRate += bs.comboRate;
+    if (bs.armorPen) armorPen += bs.armorPen;
+    if (bs.executeDmg) executeDmg += bs.executeDmg;
+    if (bs.dmgReduction) dmgReduction += bs.dmgReduction;
+    if (bs.counterDmg) counterDmg += bs.counterDmg;
+    if (bs.moveSpeed) moveSpeed += Math.round(bs.moveSpeed * (1 + (eq.enhanceLevel ?? 0) * 0.04));
+    if (bs.qiRegen) qiRegen += bs.qiRegen;
+    if (bs.spellCrit) spellCrit += bs.spellCrit;
+    if (bs.elementPen) elementPen += bs.elementPen;
+
+    if (eq.affixes) {
+      for (const af of eq.affixes) {
+        switch (af.stat) {
+          case 'atk': bonusAtk += af.value; break;
+          case 'def': bonusDef += af.value; break;
+          case 'maxHp': bonusHp += af.value; break;
+          case 'critRate': bonusCritRate += af.value; break;
+          case 'critDmg': bonusCritDmg += af.value; break;
+          case 'dodgeRate': bonusDodgeRate += af.value; break;
+          case 'attackSpeed': bonusAttackSpeed += af.value; break;
+          case 'strength': attrs.strength += af.value; break;
+          case 'constitution': attrs.constitution += af.value; break;
+          case 'agility': attrs.agility += af.value; break;
+          case 'boneRoot': attrs.boneRoot += af.value; break;
+          case 'comprehension': attrs.comprehension += af.value; break;
+          case 'metalDmg': elementDmg.metal += af.value; break;
+          case 'woodDmg': elementDmg.wood += af.value; break;
+          case 'waterDmg': elementDmg.water += af.value; break;
+          case 'fireDmg': elementDmg.fire += af.value; break;
+          case 'earthDmg': elementDmg.earth += af.value; break;
+          case 'metalRes': elementRes.metal += af.value; break;
+          case 'woodRes': elementRes.wood += af.value; break;
+          case 'waterRes': elementRes.water += af.value; break;
+          case 'fireRes': elementRes.fire += af.value; break;
+          case 'earthRes': elementRes.earth += af.value; break;
+          case 'swordQiDmg': swordQiDmg += af.value; break;
+          case 'comboRate': comboRate += af.value; break;
+          case 'armorPen': armorPen += af.value; break;
+          case 'executeDmg': executeDmg += af.value; break;
+          case 'dmgReduction': dmgReduction += af.value; break;
+          case 'counterDmg': counterDmg += af.value; break;
+          case 'moveSpeed': moveSpeed += af.value; break;
+          case 'qiRegen': qiRegen += af.value; break;
+          case 'spellCrit': spellCrit += af.value; break;
+          case 'elementPen': elementPen += af.value; break;
+        }
+      }
+    }
+  }
+
+  // 2. Combat & Immortal Skills
+  const weapon = state.equipment.weapon ? ITEMS[state.equipment.weapon.itemId] : undefined;
+  const weaponType = weapon?.weaponType ?? 'fist';
+  const swordLvl = state.skills.swordsmanship?.level ?? 1;
+  const bladeLvl = state.skills.bladecraft?.level ?? 1;
+  const fistLvl = state.skills.fistcraft?.level ?? 1;
+  const footLvl = state.skills.footwork?.level ?? 1;
+  const internalLvl = state.skills.internalQi?.level ?? 1;
+  const defLvl = state.skills.defense?.level ?? 1;
+
+  if (weaponType === 'sword') {
+    bonusAtk += Math.round(swordLvl * 1.8);
+    bonusCritRate += swordLvl * 0.002;
+  } else if (weaponType === 'blade') {
+    bonusAtk += Math.round(bladeLvl * 2.1);
+    bonusCritDmg += bladeLvl * 0.006;
+  } else {
+    bonusAtk += Math.round(fistLvl * 1.5);
+    bonusHp += fistLvl * 6;
+  }
+
+  bonusDodgeRate += footLvl * 0.0025;
+  bonusAttackSpeed += footLvl * 0.008;
+  bonusQi += internalLvl * 8;
+  cultivationMult *= 1 + internalLvl * 0.02;
+  bonusDef += Math.round(defLvl * 1.4);
+  bonusHp += defLvl * 10;
+
+  if (state.stage === 'immortal') {
+    const qiBreathLvl = state.skills.qiBreathing?.level ?? 1;
+    const fiveElLvl = state.skills.fiveElements?.level ?? 1;
+    cultivationMult *= 1 + qiBreathLvl * 0.04;
+    for (const el of ELEMENTS) {
+      elementDmg[el] += Math.round(fiveElLvl * 4);
+      elementRes[el] += Math.min(0.45, fiveElLvl * 0.006);
+    }
+  }
+
+  // 3. Equipped Martial Arts & Techniques
+  for (const tp of Object.values(state.techniques)) {
+    if (!tp.equipped) continue;
+    if (!isTechniqueActive(state, tp.id)) continue;
+    const def = TECHNIQUES[tp.id];
+    if (!def) continue;
+    const p = def.passivePerLevel;
+    if (p.atk) bonusAtk += Math.round(p.atk * tp.level);
+    if (p.def) bonusDef += Math.round(p.def * tp.level);
+    if (p.maxHp) bonusHp += Math.round(p.maxHp * tp.level);
+    if (p.maxQi) bonusQi += Math.round(p.maxQi * tp.level);
+    if (p.critRate) bonusCritRate += p.critRate * tp.level;
+    if (p.dodgeRate) bonusDodgeRate += p.dodgeRate * tp.level;
+    if (p.cultivationMult) cultivationMult *= 1 + p.cultivationMult * tp.level;
+    if (p.elementDmg && def.element) {
+      elementDmg[def.element] += Math.round(p.elementDmg * tp.level);
+    }
+  }
+
+  // 4. Active Pet / Spirit Beast
+  if (state.pets.activePetId && state.pets.owned[state.pets.activePetId]) {
+    const petInst = state.pets.owned[state.pets.activePetId];
+    const petDef = PETS[petInst.id];
+    if (petDef) {
+      const petScale = 1 + (petInst.level - 1) * 0.15 + (petInst.stageTier - 1) * 0.4;
+      bonusAtk += Math.round(petDef.baseBonuses.atk * petScale);
+      bonusDef += Math.round(petDef.baseBonuses.def * petScale);
+      bonusHp += Math.round(petDef.baseBonuses.maxHp * petScale);
+      cultivationMult *= 1 + petDef.baseBonuses.cultivationPct * petScale;
+    }
+  }
+
+  // 5. Base Attributes -> Mortal & Immortal Dual Value Conversion
+  // Strength -> ATK, Constitution -> HP & DEF, Agility -> Dodge & Speed, BoneRoot -> Cultivation & Spirit Absorption, Comprehension -> Skill XP & Crit
+  let atk = Math.round(10 + state.level * 2.5 + attrs.strength * 2.4 + bonusAtk);
+  let def = Math.round(3 + state.level * 1.2 + attrs.constitution * 1.45 + bonusDef);
+  let maxHp = Math.round(90 + state.level * 14 + attrs.constitution * 14 + bonusHp);
+  let maxQi = Math.round(40 + state.level * 5 + attrs.boneRoot * 5 + bonusQi);
+
+  // 6. Sect Passives
+  if (state.sect.sectId && SECTS[state.sect.sectId]) {
+    const sectDef = SECTS[state.sect.sectId];
+    let rankMult = 1.0;
+    for (const r of sectDef.ranks) {
+      if (state.sect.contribution >= r.minContribution) {
+        rankMult = r.bonusMult;
+      }
+    }
+    if (sectDef.passiveBonus.atkPct) atk = Math.round(atk * (1 + sectDef.passiveBonus.atkPct * rankMult));
+    if (sectDef.passiveBonus.defPct) def = Math.round(def * (1 + sectDef.passiveBonus.defPct * rankMult));
+    if (sectDef.passiveBonus.cultivationPct) {
+      cultivationMult *= 1 + sectDef.passiveBonus.cultivationPct * rankMult;
+    }
+  }
+
+  // 7. Spirit Root multipliers (Immortal phase seamlessly amplifies mortal base attributes)
+  const rootCultBonus = getSpiritRootCultivationBonus(state.spiritRoot);
+  if (state.spiritRoot.awakened) {
+    for (const el of ELEMENTS) {
+      elementDmg[el] = Math.round(
+        (elementDmg[el] + attrs.boneRoot * 0.8) * getSpiritRootElementBonus(state.spiritRoot, el)
+      );
+    }
+  }
+
+  // 8. Active Combat Style Passives (Stage 6)
+  const activeStyleId: CombatStyleId = state.combatBuild?.activeStyleId ?? 'sword';
+  const styleDef = COMBAT_STYLES[activeStyleId] ?? COMBAT_STYLES.sword;
+  const sp = styleDef.passives;
+  if (sp.atkPct) atk = Math.round(atk * (1 + sp.atkPct));
+  if (sp.defPct) def = Math.round(def * (1 + sp.defPct));
+  if (sp.maxHpPct) maxHp = Math.round(maxHp * (1 + sp.maxHpPct));
+  if (sp.critRate) bonusCritRate += sp.critRate;
+  if (sp.critDmg) bonusCritDmg += sp.critDmg;
+  if (sp.dodgeRate) bonusDodgeRate += sp.dodgeRate;
+  if (sp.attackSpeed) bonusAttackSpeed += sp.attackSpeed;
+  if (sp.swordQiDmg) swordQiDmg += sp.swordQiDmg;
+  if (sp.comboRate) comboRate += sp.comboRate;
+  if (sp.armorPen) armorPen += sp.armorPen;
+  if (sp.executeDmg) executeDmg += sp.executeDmg;
+  if (sp.dmgReduction) dmgReduction += sp.dmgReduction;
+  if (sp.counterDmg) counterDmg += sp.counterDmg;
+  if (sp.moveSpeed) moveSpeed += sp.moveSpeed;
+  if (sp.qiRegen) qiRegen += sp.qiRegen;
+  if (sp.spellCrit) spellCrit += sp.spellCrit;
+  if (sp.elementPen) elementPen += sp.elementPen;
+  if (sp.elementDmgPct) styleElementDmgPct += sp.elementDmgPct;
+
+  // 9. Active Combat Buff Pills (Stage 6)
+  for (const buff of state.combatBuild?.activeBuffs ?? []) {
+    if (buff.remainingSec <= 0) continue;
+    if (buff.atkPct) atk = Math.round(atk * (1 + buff.atkPct));
+    if (buff.defPct) def = Math.round(def * (1 + buff.defPct));
+    if (buff.critRate) bonusCritRate += buff.critRate;
+    if (buff.dodgeRate) bonusDodgeRate += buff.dodgeRate;
+    if (buff.elementDmgPct) styleElementDmgPct += buff.elementDmgPct;
+  }
+
+  // 10. Ten Fiends · Kunpeng Inheritance Bonuses (Stage 6)
+  const kpBonus = getKunpengActiveBonuses(state);
+  if (kpBonus.stage > 0) {
+    bonusDodgeRate += kpBonus.dodgeRate;
+    bonusAttackSpeed += kpBonus.attackSpeed;
+    moveSpeed += kpBonus.moveSpeed;
+    comboRate += kpBonus.comboRate;
+    if (kpBonus.agilityToAtkRatio > 0) {
+      atk += Math.round(attrs.agility * 2.4 * kpBonus.agilityToAtkRatio + atk * kpBonus.agilityToAtkRatio * 0.28);
+    }
+  }
+  const waterAdaptBonus = isBeihaiWaterMap(state.currentMapId) ? kpBonus.waterAdaptBonus : 0;
+
+  // 10b. Stage 8: High-Tier Combat Style Synergies & Celestial Academy Mentor Passives (Mod-only)
+  const upperSyn = evaluateActiveUpperSynergies(state);
+  if (upperSyn.atkPct > 0) atk = Math.round(atk * (1 + upperSyn.atkPct));
+  if (upperSyn.defPct > 0) def = Math.round(def * (1 + upperSyn.defPct));
+  if (upperSyn.maxHpPct > 0) maxHp = Math.round(maxHp * (1 + upperSyn.maxHpPct));
+  if (upperSyn.critRate > 0) bonusCritRate += upperSyn.critRate;
+  if (upperSyn.dodgeRate > 0) bonusDodgeRate += upperSyn.dodgeRate;
+  if (upperSyn.armorPen > 0) armorPen += upperSyn.armorPen;
+  if (upperSyn.counterDmg > 0) counterDmg += upperSyn.counterDmg;
+  if (upperSyn.elementDmgPct > 0) styleElementDmgPct += upperSyn.elementDmgPct;
+  if (upperSyn.attackSpeed > 0) bonusAttackSpeed += upperSyn.attackSpeed;
+  if (upperSyn.cultivationPct > 0) cultivationMult *= 1 + upperSyn.cultivationPct;
+
+  // 10c. Stage 9: Volume 5 Nine Heavens & Borderland Frontline Bonuses (Mod-only)
+  const nhBonus = evaluateNineHeavensBonuses(state);
+  if (nhBonus.atkPct > 0) atk = Math.round(atk * (1 + nhBonus.atkPct));
+  if (nhBonus.defPct > 0) def = Math.round(def * (1 + nhBonus.defPct));
+  if (nhBonus.maxHpPct > 0) maxHp = Math.round(maxHp * (1 + nhBonus.maxHpPct));
+
+  // 10d. Stage 10: Volume 6 Exotic Realm Cross-Border & Archive Bonuses (Mod-only)
+  const erBonus = evaluateExoticRealmBonuses(state);
+  if (erBonus.atkPct > 0) atk = Math.round(atk * (1 + erBonus.atkPct));
+  if (erBonus.defPct > 0) def = Math.round(def * (1 + erBonus.defPct));
+  if (erBonus.maxHpPct > 0) maxHp = Math.round(maxHp * (1 + erBonus.maxHpPct));
+
+  // 10e. Stage 11: Volume 7 Border War Frontline & Campaign Bonuses (Mod-only)
+  const bwBonus = evaluateBorderWarBonuses(state);
+  if (bwBonus.atkPct > 0) atk = Math.round(atk * (1 + bwBonus.atkPct));
+  if (bwBonus.defPct > 0) def = Math.round(def * (1 + bwBonus.defPct));
+  if (bwBonus.maxHpPct > 0) maxHp = Math.round(maxHp * (1 + bwBonus.maxHpPct));
+
+  // 10f. Stage 12: Volume 8 Immortal Domain Laws, Artifacts & Burial Imprints (Mod-only, supports negative trade-offs)
+  const idBonus = evaluateImmortalDomainBonuses(state);
+  if (idBonus.atkPct !== 0) atk = Math.round(atk * Math.max(0.5, 1 + idBonus.atkPct));
+  if (idBonus.defPct !== 0) def = Math.round(def * Math.max(0.5, 1 + idBonus.defPct));
+  if (idBonus.hpPct !== 0) maxHp = Math.round(maxHp * Math.max(0.5, 1 + idBonus.hpPct));
+  if (idBonus.cultivationPct !== 0) {
+    cultivationMult *= Math.max(0.5, 1 + idBonus.cultivationPct);
+  }
+
+  // 10g. Stage 13: Volume 9 Sea of Realms Boat, Guiding Palaces, Fragments & Erosion Trade-offs (Mod-only)
+  const seaBonus = evaluateSeaOfRealmsBonuses(state);
+  if (seaBonus.atkPct !== 0) atk = Math.round(atk * Math.max(0.5, 1 + seaBonus.atkPct));
+  if (seaBonus.defPct !== 0) def = Math.round(def * Math.max(0.5, 1 + seaBonus.defPct));
+  if (seaBonus.hpPct !== 0) maxHp = Math.round(maxHp * Math.max(0.5, 1 + seaBonus.hpPct));
+  if (seaBonus.cultivationPct !== 0) {
+    cultivationMult *= Math.max(0.5, 1 + seaBonus.cultivationPct);
+  }
+
+  // 10h. Stage 14: Volume 10 Dam Beyond, Deep Guiding Palaces, Yuanshi Zhenjie & Dark Origin Bonuses (Mod-only)
+  const ualBonus = evaluateUltimateAncientLandBonuses(state);
+  if (ualBonus.atkPct !== 0) atk = Math.round(atk * Math.max(0.5, 1 + ualBonus.atkPct));
+  if (ualBonus.defPct !== 0) def = Math.round(def * Math.max(0.5, 1 + ualBonus.defPct));
+  if (ualBonus.hpPct !== 0) maxHp = Math.round(maxHp * Math.max(0.5, 1 + ualBonus.hpPct));
+  if (ualBonus.cultivationPct !== 0) {
+    cultivationMult *= Math.max(0.5, 1 + ualBonus.cultivationPct);
+  }
+
+  // 10i. Volume 11: Above Heavens Source Refinement, Local Seal & V11 Gear Bonuses (100% zeroed when Mod OFF)
+  const v11Bonus = evaluateAboveHeavensBonuses(state);
+  if (v11Bonus.atkPct !== 0) atk = Math.round(atk * Math.max(0.5, 1 + v11Bonus.atkPct));
+  if (v11Bonus.defPct !== 0) def = Math.round(def * Math.max(0.5, 1 + v11Bonus.defPct));
+  if (v11Bonus.hpPct !== 0) maxHp = Math.round(maxHp * Math.max(0.5, 1 + v11Bonus.hpPct));
+
+  if (styleElementDmgPct > 0) {
+    for (const el of ELEMENTS) {
+      elementDmg[el] = Math.round(elementDmg[el] * (1 + styleElementDmgPct));
+    }
+  }
+
+  const baseCritRate = Math.min(0.85, bonusCritRate + attrs.comprehension * 0.002 + attrs.agility * 0.0015);
+  const baseDodgeRate = Math.min(0.72, bonusDodgeRate + attrs.agility * 0.003);
+  const baseHitRate = Math.min(0.99, bonusHitRate + attrs.agility * 0.0015);
+  const attackSpeed = Math.min(3.2, Number((bonusAttackSpeed + attrs.agility * 0.006).toFixed(2)));
+  const clampedComboRate = Math.min(0.65, Number(comboRate.toFixed(3)));
+  const clampedArmorPen = Math.min(0.65, Number(armorPen.toFixed(3)));
+  const clampedExecuteDmg = Math.min(0.9, Number(executeDmg.toFixed(3)));
+  const clampedDmgReduction = Math.min(0.55, Number(dmgReduction.toFixed(3)));
+  const clampedCounterDmg = Math.min(1.2, Number(counterDmg.toFixed(3)));
+  const clampedSpellCrit = Math.min(0.75, Number((spellCrit + attrs.comprehension * 0.0015).toFixed(3)));
+  const clampedElementPen = Math.min(0.65, Number(elementPen.toFixed(3)));
+  const finalQiRegen = Number((qiRegen + attrs.boneRoot * 0.12).toFixed(2));
+  const finalMoveSpeed = Math.round(moveSpeed + attrs.agility * 0.35 + footLvl * 0.8);
+
+  let cultivationRate = Number(
+    ((3.5 + attrs.boneRoot * 0.45 + attrs.comprehension * 0.25) * cultivationMult * rootCultBonus).toFixed(2)
+  );
+  let skillXpMult = Number((1 + attrs.comprehension * 0.025).toFixed(3));
+  let spiritSense =
+    state.stage === 'immortal'
+      ? Math.round(attrs.comprehension * 4 + attrs.boneRoot * 3 + (state.realmIndex - 12) * 120)
+      : 0;
+
+  // 11. Stage 7: Talent & Divine Abilities multipliers (R → UEX)
+  const tb = getTalentStatBonuses(state);
+  if (tb.atkPct > 0) atk = Math.round(atk * (1 + tb.atkPct));
+  if (tb.defPct > 0) def = Math.round(def * (1 + tb.defPct));
+  if (tb.maxHpPct > 0) maxHp = Math.round(maxHp * (1 + tb.maxHpPct));
+  if (tb.maxQiPct > 0) maxQi = Math.round(maxQi * (1 + tb.maxQiPct));
+  let critDmg = Number((bonusCritDmg * (1 + tb.critDmgPct)).toFixed(2));
+  let hitRate =
+    tb.hitRatePct > 0
+      ? Number((baseHitRate * (1 + tb.hitRatePct)).toFixed(4))
+      : baseHitRate;
+  let dodgeRate =
+    tb.dodgeRatePct > 0
+      ? Math.min(0.92, Number((baseDodgeRate * (1 + tb.dodgeRatePct)).toFixed(4)))
+      : baseDodgeRate;
+  const critRate = Math.min(0.95, Number((baseCritRate + tb.critRateFlat).toFixed(4)));
+  if (tb.cultivationRatePct > 0) {
+    cultivationRate = Number((cultivationRate * (1 + tb.cultivationRatePct)).toFixed(2));
+  }
+  if (tb.skillXpMultPct > 0) {
+    skillXpMult = Number((skillXpMult * (1 + tb.skillXpMultPct)).toFixed(3));
+  }
+  if (tb.spiritSensePct > 0 && spiritSense > 0) {
+    spiritSense = Math.round(spiritSense * (1 + tb.spiritSensePct));
+  }
+
+  // 12. Stage 7: 7种【祭道之上】境界丹药 — 无视规则与上限永久 +1% / 颗
+  const bd = state.beyondDaoBonuses;
+  if (bd) {
+    if (bd.atkPct > 0) atk = Math.round(atk * (1 + bd.atkPct));
+    if (bd.defPct > 0) def = Math.round(def * (1 + bd.defPct));
+    if (bd.maxHpPct > 0) maxHp = Math.round(maxHp * (1 + bd.maxHpPct));
+    if (bd.maxQiPct > 0) maxQi = Math.round(maxQi * (1 + bd.maxQiPct));
+    if (bd.critDmgPct > 0) critDmg = Number((critDmg * (1 + bd.critDmgPct)).toFixed(2));
+    if (bd.hitRatePct > 0) hitRate = Number((hitRate * (1 + bd.hitRatePct)).toFixed(4));
+    if (bd.dodgeRatePct > 0) dodgeRate = Number((dodgeRate * (1 + bd.dodgeRatePct)).toFixed(4));
+  }
+
+  const totalElDmg = ELEMENTS.reduce((sum, el) => sum + elementDmg[el], 0);
+  const styleSynergyPower = Math.round(
+    swordQiDmg * 2.2 +
+      clampedComboRate * 420 +
+      clampedArmorPen * 380 +
+      clampedExecuteDmg * 260 +
+      clampedDmgReduction * 480 +
+      clampedCounterDmg * 320 +
+      clampedSpellCrit * 320 +
+      clampedElementPen * 380 +
+      (finalMoveSpeed - 100) * 1.5
+  );
+  const combatPower = Math.round(
+    atk * 3.2 +
+      def * 2.4 +
+      maxHp * 0.22 +
+      maxQi * 0.3 +
+      totalElDmg * 1.8 +
+      critRate * 250 +
+      dodgeRate * 200 +
+      attackSpeed * 60 +
+      spiritSense * 1.5 +
+      styleSynergyPower
+  );
+
+  return {
+    maxHp,
+    maxQi,
+    atk,
+    def,
+    critRate,
+    critDmg,
+    hitRate,
+    dodgeRate,
+    attackSpeed,
+    cultivationRate,
+    skillXpMult,
+    elementDmg,
+    elementRes,
+    combatPower,
+    spiritSense,
+    attributes: attrs,
+    swordQiDmg,
+    comboRate: clampedComboRate,
+    armorPen: clampedArmorPen,
+    executeDmg: clampedExecuteDmg,
+    dmgReduction: clampedDmgReduction,
+    counterDmg: clampedCounterDmg,
+    moveSpeed: finalMoveSpeed,
+    qiRegen: finalQiRegen,
+    spellCrit: clampedSpellCrit,
+    elementPen: clampedElementPen,
+    waterAdaptBonus,
+    activeStyleId,
+    kunpengStage: kpBonus.stage,
+    v11CorruptionResist: v11Bonus.v11CorruptionResist,
+    v11WeirdDmgBonus: v11Bonus.weirdDmgBonus,
+    v11CorruptionPenaltyMult: v11Bonus.v11CorruptionPenaltyMult,
+  };
+}
+
+export function getUnlockedRingCount(realmIndex: number): number {
+  const realm = getRealmByIndex(realmIndex);
+  return realm.bonuses.extraRingSlots ?? 2;
+}
+
+export function getUnlockedTechniqueSlots(realmIndex: number): number {
+  const realm = getRealmByIndex(realmIndex);
+  return realm.bonuses.techniqueSlots ?? 2;
+}
