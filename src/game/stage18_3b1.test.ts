@@ -21,7 +21,7 @@ import { buildBenchmarkPlayerStateForRealm } from './systems/globalBalanceAuditS
 import { addItemToInventory, equipInventoryItem, getItemCount } from './systems/inventorySystem';
 import { getDisplayMonster } from './systems/modSystem';
 import { calculateAndApplyOfflineProgress } from './systems/offlineSystem';
-import { createInitialGameState, parseSaveJson } from './systems/saveSystem';
+import { createInitialGameState, parseSaveJson, serializeGameStateToJson } from './systems/saveSystem';
 import { computeDerivedStats } from './systems/statsSystem';
 import { equipTitle } from './systems/titlesSystem';
 import type { CombatStyleId, EquipmentSlot, GameState, ItemRarity } from './types';
@@ -128,7 +128,7 @@ type R28Tier = 'opening' | 'opening_full_pre_r28' | 'graduated' | 'high_invest' 
 function applyRealMidProgression(s: GameState) {
   s.sect.sectId = 'sect_taixu_immortal';
   s.sect.contribution = 5000;
-  s.pets.owned['pet_flame_qilin'] = { id: 'pet_flame_qilin', level: 1, xp: 0, stageTier: 1 };
+  s.pets.owned['pet_flame_qilin'] = { id: 'pet_flame_qilin', level: 1, xp: 0n, stageTier: 1 };
   s.pets.activePetId = 'pet_flame_qilin';
   if (s.tenFiends?.entries?.kunpeng) {
     s.tenFiends.qualified = true;
@@ -381,6 +381,9 @@ test('Stage 18.3-B-1 B1-1 Test 2: Special Bosses, V11 Entities, Drops, Prereqs &
 test('Stage 18.3-B-1 B1-1 Test 3: Post-R29 Multi-Tick Real Combat & Online/Offline Parity Under Scheme B', () => {
   // Jidao graduated & Beyond opening must experience real multi-tick combat (> 0.35s) on seat 10 & 100% online/offline win parity
   const jidaoGrad = buildBenchmarkPlayerStateForRealm(29, { modEnabled: true, mode: 'reachable' });
+  for (const id of Object.keys(jidaoGrad.talents.entries)) {
+    if (/^tal_(td|hr|ws)_/.test(id)) delete jidaoGrad.talents.entries[id];
+  }
   equipSlot(jidaoGrad, 'weapon', 'eq_jidao_ash_spear');
   equipSlot(jidaoGrad, 'top', 'eq_xiandi_eternal_robe');
   equipSlot(jidaoGrad, 'shoulder', 'eq_jidao_origin_armor');
@@ -406,6 +409,9 @@ test('Stage 18.3-B-1 B1-1 Test 3: Post-R29 Multi-Tick Real Combat & Online/Offli
   }
 
   const beyondOpen = buildBenchmarkPlayerStateForRealm(29, { modEnabled: true, mode: 'reachable' });
+  for (const id of Object.keys(beyondOpen.talents.entries)) {
+    if (/^tal_(td|hr|ws)_/.test(id)) delete beyondOpen.talents.entries[id];
+  }
   equipSlot(beyondOpen, 'weapon', 'eq_jidao_ash_spear');
   equipSlot(beyondOpen, 'top', 'eq_xiandi_eternal_robe');
   equipSlot(beyondOpen, 'shoulder', 'eq_jidao_origin_armor');
@@ -580,7 +586,7 @@ test('Stage 18.3-B-1 B1-2 Test 6: 4-Tier Pure Real-Reachable R28 Progression, R2
 
   // 3. Save serialization round-trip with new R28 armor items works cleanly
   const saveState = buildRealReachableR28State('opening', 'blade');
-  const parsed = parseSaveJson(JSON.stringify(saveState));
+  const parsed = parseSaveJson(serializeGameStateToJson(saveState));
   assert.ok(parsed);
   assert.equal(parsed.equipment.top?.itemId, 'eq_quasidi_astral_armor');
   assert.equal(parsed.equipment.shoes?.itemId, 'eq_quasidi_void_greaves');

@@ -496,6 +496,7 @@ export const REALMS: RealmDefinition[] = [
       cultivationMult: 90.0,
       extraRingSlots: 6,
       techniqueSlots: 10,
+      unlockMaps: ['baiduan_mountain'],
     },
   },
   {
@@ -521,7 +522,6 @@ export const REALMS: RealmDefinition[] = [
       cultivationMult: 160.0,
       extraRingSlots: 6,
       techniqueSlots: 10,
-      unlockMaps: ['baiduan_mountain'],
     },
   },
   {
@@ -821,9 +821,9 @@ export const REALMS: RealmDefinition[] = [
       minEx3Talents: 10,
       minUexTalents: 1,
       requiredBossCategoryKills: {
-        xianzun: 99999,
-        xianwang: 99999,
-        quasidi: 99999,
+        xianzun: 999,
+        xianwang: 999,
+        quasidi: 999,
       },
       trialBossId: 'corpse_emperor_remnant',
       trialBossName: '太初道劫·无上仙帝投影',

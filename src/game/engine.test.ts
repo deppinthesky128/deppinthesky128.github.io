@@ -37,7 +37,24 @@ import {
   resolveCombatDefeatRetreatTarget,
   startCombatActivity,
   stopActivityIfLeavingCombatMap,
+  tickCombat,
 } from './systems/combatSystem';
+import {
+  DAO_ROOT_ID,
+  DAO_TREE_META,
+  DAO_TREE_NODE_MAP,
+  DAO_TREE_NODES,
+} from './data/daoTreeData';
+import {
+  canRefundDaoNode,
+  canUnlockDaoNode,
+  evaluateDaoTreeBonuses,
+  getDaoTreePointsForRealm,
+  refundDaoNode,
+  resetDaoTree,
+  syncDaoTreePointsForRealm,
+  unlockDaoNode,
+} from './systems/daoTreeSystem';
 import {
   advanceGame,
   startCraftingActivity,
@@ -535,12 +552,17 @@ import {
 } from './data/endgameBossData';
 import {
   BUMIE_CHAIN_IDS,
+  BUMIE_TIANGONG_CHAIN_IDS,
   HUANGWU_SWORD_CHAIN_IDS,
   LIUDAO_CHAIN_IDS,
+  MOD_TALENT_CHAINS_META,
   TAHUA_CHAIN_IDS,
+  TALENT_CHAIN_IDS_MAP,
   TALENT_LIST,
   TALENT_TIER_ORDER,
   TALENTS,
+  TIANDI_CHAIN_IDS,
+  WUSHI_CHAIN_IDS,
   YUANSHI_CHAIN_IDS,
 } from './data/talentsData';
 import { QUESTS, SECTS, TECHNIQUES } from './data/techniques';
@@ -1386,7 +1408,7 @@ test('hot-toggling Mod Pack ON and OFF switches presentation, suspends/restores 
   const baseStats = computeDerivedStats(state);
 
   // Enable Mod Pack -> presentation updates, clues unlock, Mod technique bonuses activate
-  const enableRes = toggleModPack(state, 'perfect_zhetian', true);
+  const enableRes = toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.equal(enableRes.ok, true);
   assert.equal(isModEnabled(state, 'perfect_zhetian'), true);
   assert.equal(getDisplayMap(state, 'imperial_pass').name, '九天十地·帝关边荒');
@@ -1405,7 +1427,7 @@ test('hot-toggling Mod Pack ON and OFF switches presentation, suspends/restores 
   assert.ok(boostedStats.atk > baseStats.atk, 'Mod technique should boost ATK when Mod is ON');
 
   // Disable Mod Pack -> presentation reverts, clues hidden, Mod technique suspended (but data preserved!)
-  const disableRes = toggleModPack(state, 'perfect_zhetian', false);
+  const disableRes = toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(disableRes.ok, true);
   assert.equal(getDisplayMap(state, 'imperial_pass').name, '天穹雄关');
   assert.equal(getMapClues(state, 'novice_village').length, 0);
@@ -1415,7 +1437,7 @@ test('hot-toggling Mod Pack ON and OFF switches presentation, suspends/restores 
   assert.ok(state.techniques['tech_wushi_scripture']);
 
   // Re-enable Mod Pack -> everything restores losslessly
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.ok(state.lore.discoveredClues.includes('clue_novice_sword_scar'));
   assert.equal(computeDerivedStats(state).atk, boostedStats.atk);
 });
@@ -2514,8 +2536,8 @@ test('Stage 7 Talents (天赋神通) 414 Catalog Counts, Zero Realm-Only >SR, �
     );
   }
   assert.equal(coreTalents.length, 414, 'Core 9-tier talent catalog must preserve exact 414 entries');
-  assert.equal(Object.keys(EXTRA_CHAIN_TALENTS).length, 44, '4 new 11-tier Mod chains must contribute 44 entries');
-  assert.equal(TALENT_LIST.length, 458);
+  assert.equal(Object.keys(EXTRA_CHAIN_TALENTS).length, 77, '7 new 11-tier Mod chains must contribute 77 entries');
+  assert.equal(TALENT_LIST.length, 491);
   const uniqueNames = new Set(TALENT_LIST.map((t) => t.name));
   assert.equal(uniqueNames.size, TALENT_LIST.length, 'Every talent must have a distinct name');
 
@@ -2732,10 +2754,10 @@ test('Stage 7 Talents (天赋神通) 414 Catalog Counts, Zero Realm-Only >SR, �
   toggleTalentActive(state, finalId);
 
   // Mod hot-toggle OFF suspends Mod talent bonuses cleanly & ON restores losslessly
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   const vanillaAgg = getTalentStatBonuses(state);
   assert.equal(vanillaAgg.atkPct, 0);
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.equal(state.talents.entries[finalId]?.unlocked, true);
   assert.ok(getTalentStatBonuses(state).atkPct >= 10);
 });
@@ -3268,9 +3290,9 @@ test('Stage 7 Lower Realm Eight Regions (下界八域): full 8-region database, 
 });
 
 test('Stage 7 Integrity Audits: 414 Talents Audit, Kunpeng 1-4 Synergy + Stage 5 Seal, Full Supply/Graph Audit, Mod Hot-Toggle & Legacy Save', () => {
-  // 1. Talents Integrity Audit (414 core + 44 chain = 458 talents, 0 cycles, 0 broken refs, 0 above-SR realm-only unlocks)
+  // 1. Talents Integrity Audit (414 core + 77 chain = 491 talents, 0 cycles, 0 broken refs, 0 above-SR realm-only unlocks)
   const talentAudit = auditTalentsIntegrity();
-  assert.equal(talentAudit.totalTalents, 458);
+  assert.equal(talentAudit.totalTalents, 491);
   assert.equal(talentAudit.ok, true, JSON.stringify(talentAudit));
   assert.equal(talentAudit.circularPrereqPaths.length, 0);
   assert.equal(talentAudit.brokenRefs.length, 0);
@@ -3313,11 +3335,11 @@ test('Stage 7 Integrity Audits: 414 Talents Audit, Kunpeng 1-4 Synergy + Stage 5
   // 4. Mod Hot-Toggle OFF -> ON preserves VirtualGodRealm progress losslessly & hides Eight Regions when OFF
   state.currentMapId = 'region_huang';
   state.virtualGodRealm!.points = 888;
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(state.currentMapId, 'novice_village', 'Must evacuate Eight Regions map on Mod OFF');
   assert.equal(getVisibleMaps(state).some((m) => m.id === 'region_huang'), false);
 
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.equal(state.virtualGodRealm!.points, 888, 'VGR points must survive Mod OFF -> ON');
   assert.equal(Object.keys(state.virtualGodRealm!.kunpengSynergyDrills).length, 5);
   assert.equal(getVisibleMaps(state).some((m) => m.id === 'region_huang'), true);
@@ -4997,16 +5019,16 @@ test('Stage 10 Test 68: Volume 6 Seven Core Materials (>=2 Sources Each), Modera
   }
 });
 
-test('Stage 10 Test 69: Growth System Invariants — 458 Strictly Passive Mod Talents, Kunpeng 1–4 Intact & Stage 5 / Other 9 Ten Fiends Sealed', () => {
+test('Stage 10 Test 69: Growth System Invariants — 491 Strictly Passive Mod Talents, Kunpeng 1–4 Intact & Stage 5 / Other 9 Ten Fiends Sealed', () => {
   const state = prepareVolume6ReadyState('体系守恒者');
-  assert.equal(TALENT_LIST.length, 458, 'All 458 Mod talents (414 core + 44 chain) must remain intact');
+  assert.equal(TALENT_LIST.length, 491, 'All 491 Mod talents (414 core + 77 chain) must remain intact');
 
-  // All 458 talents (301 base + 157 Mod) NEVER enter combat techniques, skill bar, or have cooldowns
+  // All 491 talents (301 base + 190 Mod) NEVER enter combat techniques, skill bar, or have cooldowns
   const techIds = new Set(Object.keys(TECHNIQUES));
   const vanillaState = createInitialGameState('原版神通校验');
   const vanillaVisibleTalents = getVisibleTalents(vanillaState);
   assert.equal(vanillaVisibleTalents.length, 301, 'Vanilla sees only 301 base talents, zero Mod talents');
-  assert.equal(TALENT_LIST.filter((t) => t.modId === 'perfect_zhetian').length, 157);
+  assert.equal(TALENT_LIST.filter((t) => t.modId === 'perfect_zhetian').length, 190);
   for (const t of TALENT_LIST) {
     if (t.id.startsWith('tal_mod_')) {
       assert.equal(t.modId, 'perfect_zhetian', `Mod talent ${t.id} must be scoped to perfect_zhetian`);
@@ -5101,7 +5123,7 @@ test('Stage 10 Test 71: Mod OFF/ON Lossless Hot-Toggle, Mod Gear Stat Exclusion,
   assert.equal(importEncryptedSave(tampered).ok, false, 'Tampered WDCS1 save must be rejected');
 
   // 2. Mod OFF -> evacuates V6 map, hides all V6 maps, zeroes V6 bonuses, EXCLUDES V6 gear stats WITHOUT deleting gear!
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(state.currentMapId, 'novice_village');
   assert.equal(getVisibleMaps(state).some((m) => VOLUME6_MAP_CHAIN.includes(m.id)), false);
   assert.equal(evaluateExoticRealmBonuses(state).atkPct, 0);
@@ -5110,7 +5132,7 @@ test('Stage 10 Test 71: Mod OFF/ON Lossless Hot-Toggle, Mod Gear Stat Exclusion,
   assert.ok(statsOff.atk < statsOn.atk, 'Mod OFF must exclude Mod weapon & V6 bonuses from stats');
 
   // 3. Mod ON -> restores EVERY Volume 6 field & stats 100% losslessly!
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.equal(state.exoticRealm!.skyAbyssStep, 7);
   assert.equal(state.exoticRealm!.stablePassageUnlocked, true);
   assert.equal(state.exoticRealm!.exoticMarks, marksBefore);
@@ -5949,10 +5971,10 @@ test('Stage 11 Test 89: Volume 7 Balance, Supply, Graph, Pity & All 10 Developer
   }
 });
 
-test('Stage 11 Test 90: Growth System Invariants (458 Strictly Passive Talents, Kunpeng Stage 5 Sealed, Lv.999 Gathering Cap) & 10/10 Completion Checklist', () => {
-  // 1. 458 talents remain strictly passive permanent stat bonuses (0 in combat skill bar/cooldowns)
+test('Stage 11 Test 90: Growth System Invariants (491 Strictly Passive Talents, Kunpeng Stage 5 Sealed, Lv.999 Gathering Cap) & 10/10 Completion Checklist', () => {
+  // 1. 491 talents remain strictly passive permanent stat bonuses (0 in combat skill bar/cooldowns)
   const talentAudit = auditTalentsIntegrity();
-  assert.equal(talentAudit.totalTalents, 458);
+  assert.equal(talentAudit.totalTalents, 491);
   assert.equal(talentAudit.ok, true);
   for (const t of Object.values(TALENTS)) {
     assert.equal((t as unknown as Record<string, unknown>).cooldownSec, undefined);
@@ -6049,7 +6071,7 @@ test('Stage 11 Test 91: Mod OFF/ON Lossless Hot-Toggle, Mod Gear Stat Exclusion,
   assert.equal(importEncryptedSave(tampered).ok, false, 'Tampered WDCS1 save must be rejected');
 
   // 2. Mod OFF -> evacuates V7 map, hides all V7 maps, zeroes V7 bonuses, EXCLUDES V7 weapon stats WITHOUT deleting weapon!
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(state.currentMapId, 'novice_village');
   assert.equal(getVisibleMaps(state).some((m) => VOLUME7_MAP_CHAIN.includes(m.id)), false);
   assert.equal(evaluateBorderWarBonuses(state).atkPct, 0);
@@ -6058,7 +6080,7 @@ test('Stage 11 Test 91: Mod OFF/ON Lossless Hot-Toggle, Mod Gear Stat Exclusion,
   assert.ok(statsOff.atk < statsOn.atk, 'Mod OFF must exclude Mod weapon & V7 war bonuses');
 
   // 3. Mod ON -> restores EVERY Volume 7 field & stats 100% losslessly with schemaVersion >= 5!
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.equal(state.borderWar!.anlanTrueIdentityConfirmed, true);
   assert.equal(state.borderWar!.resources.warMerit, meritBefore);
   assert.equal(state.borderWar!.repairedFormations.includes('wf_citadel_beacon_array'), true);
@@ -6864,9 +6886,9 @@ test('Stage 12 Test 112: Existing 4/6/8 Drop Pity Deterministically Triggers on 
   }
 });
 
-test('Stage 12 Test 113: Growth Invariants — 458 Passive Talents, Kunpeng Stage 5 & 9 Ten Fiends Sealed, Lv.999 Gathering Cap & Untouched REALMS', () => {
+test('Stage 12 Test 113: Growth Invariants — 491 Passive Talents, Kunpeng Stage 5 & 9 Ten Fiends Sealed, Lv.999 Gathering Cap & Untouched REALMS', () => {
   const tAudit = auditTalentsIntegrity();
-  assert.equal(tAudit.totalTalents, 458);
+  assert.equal(tAudit.totalTalents, 491);
   assert.equal(tAudit.ok, true);
 
   assert.equal(MAX_GATHERING_SKILL_LEVEL, 999);
@@ -6950,7 +6972,7 @@ test('Stage 12 Test 115: Mod OFF/ON Lossless Hot-Toggle, Volume 8 Gear Stat Excl
   const statsOn = computeDerivedStats(state);
 
   // Mod OFF -> evacuates V8 map, zeroes V8 bonuses, excludes V8 gear stats WITHOUT deleting them!
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(state.currentMapId, 'novice_village');
   assert.equal(getVisibleMaps(state).some((m) => VOLUME8_ALL_MAP_CHAIN.includes(m.id)), false);
   assert.equal(evaluateImmortalDomainBonuses(state).atkPct, 0);
@@ -6960,7 +6982,7 @@ test('Stage 12 Test 115: Mod OFF/ON Lossless Hot-Toggle, Volume 8 Gear Stat Excl
   assert.ok(statsOff.atk < statsOn.atk && statsOff.def < statsOn.def);
 
   // Mod ON -> 100% lossless restore with bucket schemaVersion >= 6!
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.ok((state.modSaves?.perfect_zhetian?.schemaVersion ?? 0) >= 6);
   assert.equal(state.immortalDomain!.lawLevels.time, 1);
   assert.equal(state.immortalDomain!.artifactStages['art_v8_azure_lotus_lamp'], 1);
@@ -7779,9 +7801,9 @@ test('Stage 13 Test 148: All 12 Volume 9 Diagnostics (9.1–9.12) PASS, 10/10 Co
   }
 });
 
-test('Stage 13 Test 149: Long-Term Growth Invariants — 458 Strictly Passive Talents, Lv.999 Gathering Cap & Kunpeng/Ten Fiends Seals', () => {
+test('Stage 13 Test 149: Long-Term Growth Invariants — 491 Strictly Passive Talents, Lv.999 Gathering Cap & Kunpeng/Ten Fiends Seals', () => {
   const audit = auditTalentsIntegrity();
-  assert.equal(audit.totalTalents, 458);
+  assert.equal(audit.totalTalents, 491);
   assert.equal(audit.ok, true);
   assert.equal(MAX_GATHERING_SKILL_LEVEL, 999);
   assert.equal(REALMS.length, 30);
@@ -7824,7 +7846,7 @@ test('Stage 13 Test 151: Mod Hot-Toggle OFF/ON Lossless Restore (Schema v7) & Vo
   const statsOn = computeDerivedStats(state);
 
   // Mod OFF -> evacuates safely, zeros Sea bonuses, excludes Mod gear stats WITHOUT deleting gear!
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(VOLUME9_MAP_CHAIN.includes(state.currentMapId), false);
   assert.equal(evaluateSeaOfRealmsBonuses(state).atkPct, 0);
   assert.equal(state.equipment.weapon?.itemId, 'eq_v9_sea_navigator_blade');
@@ -7833,7 +7855,7 @@ test('Stage 13 Test 151: Mod Hot-Toggle OFF/ON Lossless Restore (Schema v7) & Vo
   assert.ok(statsOff.atk < statsOn.atk && statsOff.def < statsOn.def);
 
   // Mod ON -> 100% lossless restore with bucket schemaVersion >= 7!
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.ok((state.modSaves?.perfect_zhetian?.schemaVersion ?? 0) >= 7);
   assert.equal(state.seaOfRealms!.boat.level, 1);
   assert.equal(state.seaOfRealms!.routes['route_v9_channel'].anchorStabilized, true);
@@ -8341,7 +8363,7 @@ test('Stage 14 Test 168: Six IMMORTAL_EMPEROR_HISTORICAL_ECHO Events Are Strictl
   assert.equal(state.ultimateAncientLand!.playerReplacesShiHaoFinalBattle, false);
 });
 
-test('Stage 14 Test 169: Five-Stage Yuanshi Zhenjie Ultimate Clue Study Preserves 458 Passive Talents & Adds 0 Active Skills', () => {
+test('Stage 14 Test 169: Five-Stage Yuanshi Zhenjie Ultimate Clue Study Preserves 491 Passive Talents & Adds 0 Active Skills', () => {
   const state = prepareVolume10ReadyState('原始真解参悟者');
   completeAll7DamCrossingSteps(state);
   assert.equal(YUANSHI_ULTIMATE_STAGES.length, 5);
@@ -8356,9 +8378,9 @@ test('Stage 14 Test 169: Five-Stage Yuanshi Zhenjie Ultimate Clue Study Preserve
   assert.equal(state.ultimateAncientLand!.yuanshiUltimateStage, 5);
   assert.equal(state.combatBuild.strategy.skillOrder.length, skillBarBefore);
 
-  // Verify 458 talents remain strictly permanent passive with zero duplicate stat stacking
+  // Verify 491 talents remain strictly permanent passive with zero duplicate stat stacking
   const audit = auditTalentsIntegrity();
-  assert.equal(audit.totalTalents, 458);
+  assert.equal(audit.totalTalents, 491);
   assert.equal(audit.ok, true);
   assert.ok(TALENTS['tal_ys_01_banxue_guwen'] && TALENTS['tal_ys_11_wandao_tonggui']);
 });
@@ -8693,7 +8715,7 @@ test('Stage 14 Test 188: Mod Hot-Toggle OFF/ON Lossless Restore (Schema v8) & Vo
   const statsOn = computeDerivedStats(state);
 
   // Mod OFF -> evacuates cleanly, zeros Vol 10 bonuses, excludes Vol 10 gear stats WITHOUT deleting gear!
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(VOLUME10_ALL_MAP_CHAIN.includes(state.currentMapId), false);
   assert.equal(evaluateUltimateAncientLandBonuses(state).atkPct, 0);
   assert.equal(state.equipment.weapon?.itemId, 'eq_v10_dam_warden_sword');
@@ -8702,7 +8724,7 @@ test('Stage 14 Test 188: Mod Hot-Toggle OFF/ON Lossless Restore (Schema v8) & Vo
   assert.ok(statsOff.atk < statsOn.atk && statsOff.def < statsOn.def);
 
   // Mod ON -> 100% lossless restore with bucket schemaVersion >= 8!
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.ok((state.modSaves?.perfect_zhetian?.schemaVersion ?? 0) >= 8);
   assert.equal(state.ultimateAncientLand!.damCrossingStep, 7);
   assert.equal(state.ultimateAncientLand!.damBeyondAnchorStabilized, true);
@@ -9192,9 +9214,9 @@ test('Stage 15 Test 197: Cross-Volume Continuous Real-Player Save & Legacy Pre-A
   assert.ok(loaded.state);
   assert.ok(loaded.state.exploration!.completedNodes.includes('node_v10_storm_altar'));
 
-  toggleModPack(loaded.state, 'perfect_zhetian', false);
+  toggleModPack(loaded.state, 'perfect_zhetian', false, { bypassRealmLock: true });
   syncUnlockedMaps(loaded.state);
-  toggleModPack(loaded.state, 'perfect_zhetian', true);
+  toggleModPack(loaded.state, 'perfect_zhetian', true, { bypassRealmLock: true });
   syncUnlockedMaps(loaded.state);
   assert.ok(loaded.state.exploration!.completedNodes.includes('node_v10_storm_altar'));
   assert.equal(loaded.state.unlockedMaps.includes('stone_village'), true);
@@ -10112,7 +10134,7 @@ test('Stage 17 Test 208: Schema 8->9 Explicit Migration, WDCS1 Roundtrip, V9/V10
 
   // 2) Dormant bucket migration (Mod OFF with schema v8 bucket -> upgraded to 9)
   const dormant = prepareVolume11ReadyState('休眠分桶测试');
-  toggleModPack(dormant, 'perfect_zhetian', false);
+  toggleModPack(dormant, 'perfect_zhetian', false, { bypassRealmLock: true });
   dormant.modSaves!.perfect_zhetian!.schemaVersion = 8;
   delete dormant.modSaves!.perfect_zhetian!.aboveHeavens;
   migrateGameStateModSchema(dormant);
@@ -10162,7 +10184,7 @@ test('Stage 17 Test 209: Volume 11 Strict Mod Isolation, Hot-Toggle OFF/ON Lossl
   assert.ok((statsOn.v11CorruptionResist ?? 0) > 0);
 
   // Toggle Mod OFF -> cleans aboveHeavens, evacuates V11 map, zeroes bonuses, keeps gear un-deleted
-  toggleModPack(state, 'perfect_zhetian', false);
+  toggleModPack(state, 'perfect_zhetian', false, { bypassRealmLock: true });
   assert.equal(state.aboveHeavens, undefined);
   assert.equal(state.currentMapId, 'novice_village');
   assert.equal(state.equipment.weapon?.itemId, 'eq_v11_seal_origin_sword');
@@ -10172,7 +10194,7 @@ test('Stage 17 Test 209: Volume 11 Strict Mod Isolation, Hot-Toggle OFF/ON Lossl
   assert.ok(statsOff.atk < statsOn.atk);
 
   // Toggle Mod ON -> restores 100% of V11 state and bonuses
-  toggleModPack(state, 'perfect_zhetian', true);
+  toggleModPack(state, 'perfect_zhetian', true, { bypassRealmLock: true });
   assert.equal(state.aboveHeavens!.enteredAt, 9000);
   assert.equal(state.aboveHeavens!.v11SourceRefinement.dao_heart_tempering, 1);
   assert.equal(state.modSaves?.perfect_zhetian?.schemaVersion, 9);
@@ -11011,8 +11033,10 @@ function buildV11R2SampleState(kind: 'A0' | 'A+' | 'B' | 'C0' | 'C+'): GameState
       : kind === 'B'
         ? ['R', 'SR', 'SSR', 'UR', 'EX', 'EX+']
         : ['R', 'SR', 'SSR', 'UR'];
+  const preThreeEmperorExcluded = new Set(['tiandi_chain', 'bumie_tiangong_chain', 'wushi_chain']);
   s.talents = { entries: {} };
   for (const t of Object.values(TALENTS)) {
+    if (preThreeEmperorExcluded.has(t.chainGroup ?? '')) continue;
     if (allowedTiers.includes(t.tier)) {
       s.talents.entries[t.id] = {
         id: t.id,
@@ -11375,3 +11399,505 @@ test('Stage 17 V11-R2 Test 221: Online vs Offline Multi-Phase Parity, Zero Dupli
   assert.equal(highCorrState.aboveHeavens!.canonUltimateTrueBodiesUntouched, true, 'Canon boundary flag must stay intact');
 });
 
+test('Map Unlock Adjustments: Baiduan Mountain unlocks at 元婴期 (R16) & Lower Realm Eight Regions unlock at 炼虚期 (R18)', () => {
+  // 1. Baiduan Mountain metadata & REALMS bonuses
+  assert.equal(MAPS.baiduan_mountain.unlockCondition.minRealmIndex, 16);
+  assert.ok(REALMS[16].bonuses.unlockMaps?.includes('baiduan_mountain'));
+  assert.equal(Boolean(REALMS[17].bonuses.unlockMaps?.includes('baiduan_mountain')), false);
+  assert.equal(MOD_REALM_EXPLORATION_GATES[17], 'baiduan_mountain');
+
+  // 2. Baiduan Mountain stays locked at R15 (金丹期) even after completing Great Wilderness, then unlocks at R16 (元婴期)
+  const bd = createInitialGameState('百断元婴验证', 1000);
+  toggleModPack(bd, 'perfect_zhetian', true);
+  bd.stage = 'immortal';
+  bd.spiritRoot.awakened = true;
+  bd.realmIndex = 15; // 金丹期
+  bd.lore.plotFlags.push('flag_v1_relic_resonance');
+  for (const n of EXPLORATION_NODES.filter((x) => x.mapId === 'great_wilderness' && x.category === 'main')) {
+    bd.exploration!.completedNodes.push(n.id);
+  }
+  syncUnlockedMaps(bd);
+  assert.equal(bd.unlockedMaps.includes('great_wilderness'), true);
+  assert.equal(bd.unlockedMaps.includes('baiduan_mountain'), false, 'Baiduan Mountain must stay locked at R15');
+
+  bd.realmIndex = 16; // 元婴期
+  syncUnlockedMaps(bd);
+  assert.equal(bd.unlockedMaps.includes('baiduan_mountain'), true, 'Baiduan Mountain must unlock at R16 (元婴期)');
+
+  // 3. Lower Realm Eight Regions & Vol 2 core/sanctum prerequisites unlock cleanly at R18 (炼虚期)
+  assert.equal(MAPS.kunpeng_core_zone.unlockCondition.minRealmIndex, 18);
+  assert.equal(MAPS.kunpeng_trial_sanctum.unlockCondition.minRealmIndex, 18);
+  assert.equal(MAPS.region_huang.unlockCondition.minRealmIndex, 18);
+  assert.equal(MAPS.region_huo.unlockCondition.minRealmIndex, 18);
+  const v2FinalQuest = QUESTS.find((q) => q.id === 'q_mod_v2_3_inheritance_trial');
+  assert.equal(v2FinalQuest?.reqRealmIndex, 18);
+
+  const r18 = createInitialGameState('八域炼虚验证', 1000);
+  toggleModPack(r18, 'perfect_zhetian', true);
+  r18.stage = 'immortal';
+  r18.spiritRoot.awakened = true;
+  r18.realmIndex = 17; // 化神期
+  for (const mId of [
+    'crimson_mountain',
+    'stone_village',
+    'great_wilderness',
+    'baiduan_mountain',
+    'kunpeng_nest',
+    'beihai_outer',
+    'kunpeng_outer_nest',
+    'kunpeng_outer_hall',
+    'kunpeng_core_zone',
+    'kunpeng_trial_sanctum',
+  ]) {
+    for (const n of EXPLORATION_NODES.filter((x) => x.mapId === mId && x.category === 'main')) {
+      r18.exploration!.completedNodes.push(n.id);
+    }
+  }
+  r18.lore.plotFlags.push(
+    'flag_v1_relic_resonance',
+    'flag_v1_northsea_chart',
+    'flag_v1_kunpeng_qualified',
+    'flag_v2_beihai_outer_cleared',
+    'flag_v2_outer_nest_cleared',
+    'flag_v2_outer_hall_cleared',
+    'flag_v2_core_qualified',
+    'flag_v2_kunpeng_trial_cleared'
+  );
+  syncUnlockedMaps(r18);
+  assert.equal(r18.unlockedMaps.includes('region_huang'), false, 'Eight Regions must stay locked at R17');
+
+  r18.realmIndex = 18; // 炼虚期
+  syncUnlockedMaps(r18);
+  assert.equal(r18.unlockedMaps.includes('kunpeng_core_zone'), true, 'kunpeng_core_zone must unlock at R18');
+  assert.equal(r18.unlockedMaps.includes('kunpeng_trial_sanctum'), true, 'kunpeng_trial_sanctum must unlock at R18');
+  assert.equal(
+    r18.unlockedMaps.includes('region_huang'),
+    true,
+    'Lower Realm Eight Regions (region_huang) must unlock at R18 (炼虚期) without requiring R19'
+  );
+});
+
+test('Three Emperor UEX Chains (tiandi_chain, bumie_tiangong_chain, wushi_chain): 33 Talents, Gates, Mod Isolation & Derived Stat Stacking', () => {
+  assert.equal(MOD_TALENT_CHAINS_META.length, 8);
+  for (const chainId of ['tiandi_chain', 'bumie_tiangong_chain', 'wushi_chain']) {
+    assert.ok(MOD_TALENT_CHAINS_META.some((m) => m.id === chainId), `Missing chain meta ${chainId}`);
+    assert.equal(TALENT_CHAIN_IDS_MAP[chainId]?.length, 11, `Chain ${chainId} must have 11 steps`);
+  }
+  assert.equal(TIANDI_CHAIN_IDS[0], 'tal_td_01_kuhai_shengquan');
+  assert.equal(TIANDI_CHAIN_IDS[10], 'tal_td_11_xiandao_tiandijing');
+  assert.equal(BUMIE_TIANGONG_CHAIN_IDS[0], 'tal_hr_01_fanti_zhixin');
+  assert.equal(BUMIE_TIANGONG_CHAIN_IDS[10], 'tal_hr_11_xiandao_bumietiangong');
+  assert.equal(WUSHI_CHAIN_IDS[0], 'tal_ws_01_daotai_chuxian');
+  assert.equal(WUSHI_CHAIN_IDS[10], 'tal_ws_11_xiandao_wushijing');
+
+  const allThreeIds = [...TIANDI_CHAIN_IDS, ...BUMIE_TIANGONG_CHAIN_IDS, ...WUSHI_CHAIN_IDS];
+  assert.equal(allThreeIds.length, 33);
+  for (const id of allThreeIds) {
+    assert.equal(TALENTS[id].modId, 'perfect_zhetian', `${id} must carry modId perfect_zhetian`);
+  }
+
+  // Zero collision with existing boss-drop talents and unique names/IDs across all 491 talents
+  assert.equal(new Set(TALENT_LIST.map((t) => t.id)).size, 491);
+  assert.equal(new Set(TALENT_LIST.map((t) => t.name)).size, 491);
+  assert.notEqual(TALENTS.tal_hr_11_xiandao_bumietiangong.name, '不灭天功');
+  assert.notEqual(TALENTS.tal_ws_11_xiandao_wushijing.name, '无始经');
+
+  // Mod isolation: invisible & inert when Mod OFF
+  const vanilla = createInitialGameState('三帝隔离校验', 1000);
+  vanilla.stage = 'immortal';
+  vanilla.spiritRoot.awakened = true;
+  vanilla.realmIndex = 29;
+  const vanillaBaseStats = computeDerivedStats(vanilla);
+  assert.equal(
+    getVisibleTalents(vanilla).some((t) => allThreeIds.includes(t.id)),
+    false,
+    '33 new Mod chain talents must stay hidden when Mod is OFF'
+  );
+  for (const id of allThreeIds) {
+    assert.equal(canUnlockTalent(vanilla, id).canUnlock, false);
+    vanilla.talents.entries[id] = { id, unlocked: true, active: true, comprehension: 100, unlockedAt: 1000 };
+  }
+  const vanillaAfterInject = computeDerivedStats(vanilla);
+  assert.equal(vanillaAfterInject.atk, vanillaBaseStats.atk, 'Disabled Mod talents must not apply ATK');
+  assert.equal(vanillaAfterInject.def, vanillaBaseStats.def, 'Disabled Mod talents must not apply DEF');
+  assert.equal(vanillaAfterInject.maxHp, vanillaBaseStats.maxHp, 'Disabled Mod talents must not apply MaxHP');
+
+  // Gate enforcement & full step-by-step evolution with Mod ON
+  const state = createInitialGameState('三帝传人', 1000);
+  toggleModPack(state, 'perfect_zhetian', true);
+  state.stage = 'immortal';
+  state.spiritRoot.awakened = true;
+  state.realmIndex = 29;
+  state.cultivationXp = 1e24;
+
+  // Step 1 starters blocked before node_v1_prologue_relic
+  for (const starterId of [TIANDI_CHAIN_IDS[0], BUMIE_TIANGONG_CHAIN_IDS[0], WUSHI_CHAIN_IDS[0]]) {
+    assert.equal(canUnlockTalent(state, starterId).canUnlock, false);
+  }
+  state.exploration!.completedNodes.push('node_v1_prologue_relic');
+  for (const starterId of [TIANDI_CHAIN_IDS[0], BUMIE_TIANGONG_CHAIN_IDS[0], WUSHI_CHAIN_IDS[0]]) {
+    assert.equal(unlockTalent(state, starterId).ok, true);
+  }
+
+  // Step 2 stays blocked until prereq comprehension >= 60% and map/puzzle/skill gate met
+  assert.equal(canUnlockTalent(state, TIANDI_CHAIN_IDS[1]).canUnlock, false);
+
+  // Satisfy all exploration, puzzle, clue, boss, and skill prerequisites to walk all 3 chains to UEX
+  for (const n of EXPLORATION_NODES) {
+    if (n.category !== 'repeatable' && !state.exploration!.completedNodes.includes(n.id)) {
+      state.exploration!.completedNodes.push(n.id);
+    }
+  }
+  for (const p of Object.values(EXPLORATION_PUZZLES)) {
+    state.exploration!.puzzles[p.id] = {
+      puzzleId: p.id,
+      solved: true,
+      currentStage: p.stages.length,
+      attempts: 1,
+      hintsUnlocked: 0,
+      perfectClear: true,
+    };
+  }
+  for (const c of HISTORICAL_CLUES) {
+    if (!state.lore.discoveredClues.includes(c.id)) state.lore.discoveredClues.push(c.id);
+  }
+  for (const sk of Object.values(state.skills)) sk.level = 99;
+  state.defeatedBosses.push(
+    'anlan_projection',
+    'special_boss_cangdi',
+    'special_boss_hongdi',
+    'special_boss_yudi',
+    'special_boss_mieshi',
+    'special_boss_corpse_emperor',
+    'special_boss_cao_yusheng',
+    'special_boss_ruthless_empress',
+    'special_boss_pollen_empress',
+    'special_boss_wushi_emperor',
+    'special_boss_butcher'
+  );
+
+  const preEvolutionStats = computeDerivedStats(state);
+  for (const chainIds of [TIANDI_CHAIN_IDS, BUMIE_TIANGONG_CHAIN_IDS, WUSHI_CHAIN_IDS]) {
+    for (let i = 0; i < chainIds.length; i++) {
+      const id = chainIds[i];
+      if (!state.talents.entries[id]?.unlocked) {
+        const res = unlockTalent(state, id);
+        assert.equal(res.ok, true, `Failed to unlock ${id}: ${res.message}`);
+      }
+      while ((state.talents.entries[id]?.comprehension ?? 0) < 100) {
+        const cr = comprehendTalent(state, id, 25);
+        assert.equal(cr.ok, true, cr.message);
+      }
+    }
+  }
+
+  assert.equal(state.talents.entries.tal_td_11_xiandao_tiandijing?.unlocked, true);
+  assert.equal(state.talents.entries.tal_hr_11_xiandao_bumietiangong?.unlocked, true);
+  assert.equal(state.talents.entries.tal_ws_11_xiandao_wushijing?.unlocked, true);
+
+  const postStats = computeDerivedStats(state);
+  assert.ok(postStats.atk > preEvolutionStats.atk, '3 UEX chains must significantly boost ATK');
+  assert.ok(postStats.def > preEvolutionStats.def, '3 UEX chains must significantly boost DEF');
+  assert.ok(postStats.maxHp > preEvolutionStats.maxHp, '3 UEX chains must significantly boost MaxHP');
+  assert.ok(postStats.maxQi > preEvolutionStats.maxQi, '3 UEX chains must significantly boost MaxQi');
+  assert.ok(postStats.critDmg > preEvolutionStats.critDmg, '3 UEX chains must boost CritDmg');
+  assert.ok(postStats.critRate > preEvolutionStats.critRate, '3 UEX chains must boost CritRate');
+  assert.ok(postStats.hitRate > preEvolutionStats.hitRate, '3 UEX chains must boost HitRate');
+  assert.ok(postStats.dodgeRate > preEvolutionStats.dodgeRate, '3 UEX chains must boost DodgeRate');
+  assert.ok(postStats.cultivationRate > preEvolutionStats.cultivationRate, '3 UEX chains must boost cultivationRate');
+  assert.ok(postStats.skillXpMult > preEvolutionStats.skillXpMult, '3 UEX chains must boost skillXpMult');
+  assert.ok(postStats.spiritSense > preEvolutionStats.spiritSense, '3 UEX chains must boost spiritSense');
+});
+
+
+
+
+// ============================================================================
+// 仙途道树 (Dao Tree) BD 构筑系统自动化测试
+// ============================================================================
+
+function collectMinimalClosure(nodeId: string): Set<string> {
+  const out = new Set<string>();
+  const visit = (id: string) => {
+    if (out.has(id)) return;
+    out.add(id);
+    const node = DAO_TREE_NODE_MAP[id];
+    if (!node) return;
+    for (const p of node.prereqNodeIds) visit(p);
+  };
+  visit(nodeId);
+  return out;
+}
+
+function unlockNodeWithPrereqs(state: ReturnType<typeof createInitialGameState>, targetId: string) {
+  const closure = collectMinimalClosure(targetId);
+  const ordered = [...closure].sort(
+    (a, b) => (DAO_TREE_NODE_MAP[a]?.tier ?? 0) - (DAO_TREE_NODE_MAP[b]?.tier ?? 0)
+  );
+  for (const id of ordered) {
+    if (id === DAO_ROOT_ID) continue;
+    if (state.daoTree?.unlockedNodeIds.includes(id)) continue;
+    const res = unlockDaoNode(state, id);
+    assert.equal(res.ok, true, `Expected unlock ${id} to succeed: ${res.message}`);
+  }
+}
+
+test('Dao Tree topology: 309 unique nodes, total cost 1052, min path 84, pairwise distance >= 25', () => {
+  assert.equal(DAO_TREE_NODES.length, 309, 'Dao Tree must contain exactly 309 nodes');
+  const idSet = new Set(DAO_TREE_NODES.map((n) => n.id));
+  assert.equal(idSet.size, 309, 'All Dao Tree node IDs must be unique');
+  assert.equal(DAO_TREE_META.totalCost, 1052, 'Total cost across all 309 nodes must equal 1052');
+
+  const root = DAO_TREE_NODE_MAP[DAO_ROOT_ID];
+  assert.ok(root && root.tier === 0 && root.cost === 0, 'Root node must be Lv0 free');
+
+  // Verify cost === tier, valid prereqs, and 2-of-1 constraint on Lv2+
+  for (const n of DAO_TREE_NODES) {
+    assert.equal(n.cost, n.tier, `Node ${n.id} cost must equal tier`);
+    if (n.tier >= 2) {
+      assert.equal(n.minPrereqCount, 2, `Lv${n.tier} node ${n.id} must require 2 prerequisites`);
+      assert.ok(n.prereqNodeIds.length >= 2, `Lv${n.tier} node ${n.id} must list >= 2 prerequisites`);
+    }
+    for (const p of n.prereqNodeIds) {
+      assert.ok(idSet.has(p), `Missing prerequisite ${p} for ${n.id}`);
+    }
+  }
+
+  // Main trunk Lv7 min path cost === 84
+  for (const trunk of ['sword', 'blade', 'body', 'agility'] as const) {
+    for (const j of [0, 1]) {
+      const id = `dao_${trunk}_core_t7_${j}`;
+      const closure = collectMinimalClosure(id);
+      const minCost = [...closure].reduce((s, x) => s + DAO_TREE_NODE_MAP[x].cost, 0);
+      assert.equal(minCost, 84, `Min path to ${id} must cost 84 points, got ${minCost}`);
+    }
+  }
+
+  // Minimum pairwise Euclidean distance >= 25 logical px
+  let minDist = Infinity;
+  for (let i = 0; i < DAO_TREE_NODES.length; i += 1) {
+    for (let j = i + 1; j < DAO_TREE_NODES.length; j += 1) {
+      const a = DAO_TREE_NODES[i];
+      const b = DAO_TREE_NODES[j];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d < minDist) minDist = d;
+    }
+  }
+  assert.ok(minDist >= 25, `Minimum pairwise node distance must be >= 25, got ${minDist.toFixed(2)}`);
+});
+
+test('Dao Tree 2-of-1 pyramid lock, single refund anti-breakage, and full reset', () => {
+  const state = createInitialGameState('道树测试');
+  state.realmIndex = 10;
+  syncDaoTreePointsForRealm(state);
+
+  // Lv2 node requires BOTH Lv1 prerequisites
+  const lv2Id = 'dao_sword_core_t2_0';
+  const prereqs = DAO_TREE_NODE_MAP[lv2Id].prereqNodeIds;
+  assert.equal(prereqs.length, 2);
+
+  assert.equal(canUnlockDaoNode(state, lv2Id).ok, false, 'Cannot unlock Lv2 with 0 prereqs');
+  assert.equal(unlockDaoNode(state, prereqs[0]).ok, true);
+  assert.equal(canUnlockDaoNode(state, lv2Id).ok, false, 'Cannot unlock Lv2 with only 1 of 2 prereqs');
+
+  assert.equal(unlockDaoNode(state, prereqs[1]).ok, true);
+  assert.equal(canUnlockDaoNode(state, lv2Id).ok, true, 'Can unlock Lv2 once both prereqs are lit');
+  assert.equal(unlockDaoNode(state, lv2Id).ok, true);
+  assert.equal(state.daoTree!.spentPoints, 1 + 1 + 2);
+
+  // Single refund must NOT break unlocked Lv2 child
+  assert.equal(canRefundDaoNode(state, DAO_ROOT_ID).ok, false, 'Cannot refund root');
+  assert.equal(canRefundDaoNode(state, prereqs[0]).ok, false, 'Cannot refund prereq while child is lit');
+  assert.equal(refundDaoNode(state, prereqs[0]).ok, false);
+
+  // Refund child first, then prereq succeeds
+  assert.equal(refundDaoNode(state, lv2Id).ok, true);
+  assert.equal(canRefundDaoNode(state, prereqs[0]).ok, true);
+  assert.equal(refundDaoNode(state, prereqs[0]).ok, true);
+  assert.equal(state.daoTree!.spentPoints, 1);
+
+  // Full reset refunds all remaining points and keeps root
+  const reset = resetDaoTree(state);
+  assert.equal(reset.ok, true);
+  assert.equal(reset.refunded, 1);
+  assert.deepEqual(state.daoTree!.unlockedNodeIds, [DAO_ROOT_ID]);
+  assert.equal(state.daoTree!.spentPoints, 0);
+});
+
+test('Dao Tree 30-realm point accumulation = 465, breakthrough sync, and legacy save compatibility', () => {
+  assert.equal(getDaoTreePointsForRealm(0), 1);
+  assert.equal(getDaoTreePointsForRealm(29), 465);
+  let sum = 0;
+  for (let r = 0; r < 30; r += 1) {
+    sum += r + 1;
+    assert.equal(getDaoTreePointsForRealm(r), sum);
+  }
+
+  // Legacy save without daoTree field loads cleanly and auto-grants points for realmIndex
+  const legacy = createInitialGameState('旧档道友');
+  legacy.realmIndex = 12;
+  delete legacy.daoTree;
+  const raw = JSON.stringify(legacy);
+  const parsed = parseSaveJson(raw);
+  assert.ok(parsed, 'Legacy save without daoTree must parse cleanly');
+  assert.ok(parsed.daoTree, 'Parsed legacy save must initialize daoTree');
+  assert.equal(parsed.daoTree.totalPoints, getDaoTreePointsForRealm(12));
+  assert.deepEqual(parsed.daoTree.unlockedNodeIds, [DAO_ROOT_ID]);
+  assert.equal(parsed.daoTree.spentPoints, 0);
+
+  // Breakthrough updates totalPoints automatically
+  const btState = createInitialGameState('突破测试');
+  btState.realmIndex = 0;
+  syncDaoTreePointsForRealm(btState);
+  assert.equal(btState.daoTree!.totalPoints, 1);
+  btState.cultivationXp = 1_000_000;
+  btState.level = 20;
+  btState.baseAttributes.strength = 20;
+  btState.skills.internalQi.level = 5;
+  for (const ir of REALMS[1].breakthroughReq.requiredItems ?? []) {
+    addItemToInventory(btState, ir.itemId, ir.count);
+  }
+  const btRes = attemptRealmBreakthrough(btState, () => 0.5);
+  assert.equal(btRes.ok, true, btRes.reason);
+  assert.equal(btState.realmIndex, 1);
+  assert.equal(btState.daoTree!.totalPoints, 3);
+});
+
+test('Dao Tree extreme negative-stat keystones stay strictly finite and positive', () => {
+  const state = createInitialGameState('负面代价测试');
+  state.realmIndex = 29;
+  state.level = 100;
+  syncDaoTreePointsForRealm(state);
+
+  // Unlock 舍身剑道 (DEF -85%), 血魔剑心 (MaxHP -70%), and 分光化影 (MaxHP -30%) together
+  unlockNodeWithPrereqs(state, 'dao_sword_core_t7_1'); // includes 血魔剑心 + 舍身剑道 path
+  unlockNodeWithPrereqs(state, 'dao_sword_core_t6_0'); // 血魔剑心 (-70% MaxHP)
+  unlockNodeWithPrereqs(state, 'dao_agility_core_t7_0'); // 分光化影 (-30% MaxHP)
+
+  const evalRes = evaluateDaoTreeBonuses(state);
+  assert.ok(evalRes.keystones.includes('sword_def_to_atk_20'));
+  assert.ok(evalRes.keystones.includes('sword_blood_crit_leech'));
+  assert.ok(evalRes.keystones.includes('agility_shadow_double_hit'));
+  assert.ok(evalRes.bonuses.maxHpPct <= -0.9, 'Combined MaxHP penalty should be <= -90%');
+
+  const stats = computeDerivedStats(state);
+  for (const [k, v] of Object.entries({
+    atk: stats.atk,
+    def: stats.def,
+    maxHp: stats.maxHp,
+    maxQi: stats.maxQi,
+    attackSpeed: stats.attackSpeed,
+    critDmg: stats.critDmg,
+    hitRate: stats.hitRate,
+    dodgeRate: stats.dodgeRate,
+    combatPower: stats.combatPower,
+  })) {
+    assert.ok(Number.isFinite(v), `Stat ${k} must be finite, got ${v}`);
+  }
+  assert.ok(stats.atk > 0, 'ATK must remain strictly positive');
+  assert.ok(stats.def > 0, 'DEF must remain positive under 0.15 floor');
+  assert.ok(stats.maxHp > 0, 'MaxHP must remain strictly positive under 0.15 floor');
+  assert.ok(stats.maxQi > 0, 'MaxQi must remain strictly positive');
+  assert.ok(stats.attackSpeed > 0, 'AttackSpeed must remain strictly positive');
+});
+
+test('Dao Tree combat keystones fire cleanly in online tickCombat and offline settlement', () => {
+  // 1) Blade 一刀斩 (speed lock 0.5, 8x forced crit) vs baseline
+  const baseState = createInitialGameState('基线测试');
+  baseState.realmIndex = 20;
+  baseState.level = 60;
+  syncDaoTreePointsForRealm(baseState);
+  const bladeState = createInitialGameState('刀道基石测试');
+  bladeState.realmIndex = 20;
+  bladeState.level = 60;
+  syncDaoTreePointsForRealm(bladeState);
+  unlockNodeWithPrereqs(bladeState, 'dao_blade_core_t7_1'); // 一刀斩
+  const bladeStats = computeDerivedStats(bladeState);
+  assert.equal(bladeStats.attackSpeed, 0.5, '一刀斩 must lock attackSpeed to 0.5');
+
+  const DUMMY_HP = Math.max(1_000_000, bladeStats.atk * 1000);
+  baseState.unlockedMaps = ['novice_village', 'bamboo_forest'];
+  startCombatActivity(baseState, 'bamboo_forest', 'wild_boar', true);
+  baseState.combat.monsterHp = DUMMY_HP;
+  baseState.combat.monsterMaxHp = DUMMY_HP;
+  const baseHpBefore = baseState.combat.monsterHp;
+  tickCombat(baseState, 3.0, () => 0.5);
+  const baseDmg = baseHpBefore - baseState.combat.monsterHp;
+
+  bladeState.unlockedMaps = ['novice_village', 'bamboo_forest'];
+  startCombatActivity(bladeState, 'bamboo_forest', 'wild_boar', true);
+  bladeState.combat.monsterHp = DUMMY_HP;
+  bladeState.combat.monsterMaxHp = DUMMY_HP;
+  const bladeHpBefore = bladeState.combat.monsterHp;
+  tickCombat(bladeState, 3.0, () => 0.5);
+  const bladeDmg = bladeHpBefore - bladeState.combat.monsterHp;
+  assert.ok(bladeDmg > baseDmg * 4, `一刀斩 8x crit should deal >4x baseline dmg (${bladeDmg} vs ${baseDmg})`);
+
+  // 2) Body 万劫不磨 (10% maxHp hit cap) + 不灭金身 (no crit & HP reflect)
+  const bodyState = createInitialGameState('肉身基石测试');
+  bodyState.realmIndex = 20;
+  bodyState.level = 60;
+  syncDaoTreePointsForRealm(bodyState);
+  unlockNodeWithPrereqs(bodyState, 'dao_body_core_t7_1'); // 万劫不磨
+  unlockNodeWithPrereqs(bodyState, 'dao_body_core_t6_0'); // 不灭金身
+  const bodyStats = computeDerivedStats(bodyState);
+  assert.equal(bodyStats.critRate, 0, '不灭金身 must lock critRate to 0');
+  bodyState.unlockedMaps = ['novice_village', 'bamboo_forest'];
+  startCombatActivity(bodyState, 'bamboo_forest', 'wild_boar', true);
+  bodyState.currentHp = bodyStats.maxHp;
+  bodyState.combat.monsterHp = DUMMY_HP;
+  bodyState.combat.monsterMaxHp = DUMMY_HP;
+  bodyState.combat.playerAttackTimer = 0;
+  bodyState.combat.monsterAttackTimer = 10; // trigger immediate monster hit
+  tickCombat(bodyState, 0.1, () => 0.99); // rng=0.99 ensures no dodge
+  const maxAllowedHit = Math.max(1, Math.round(bodyStats.maxHp * 0.1));
+  assert.ok(
+    bodyStats.maxHp - bodyState.currentHp <= maxAllowedHit,
+    `万劫不磨 must cap single hit to <= 10% maxHp (${bodyStats.maxHp - bodyState.currentHp} <= ${maxAllowedHit})`
+  );
+  assert.ok(
+    bodyState.combat.monsterHp < DUMMY_HP,
+    '不灭金身 must reflect damage to attacker on hit'
+  );
+
+  // 3) Sword 血魔剑心 (crit leech)
+  const swordState = createInitialGameState('剑道基石测试');
+  swordState.realmIndex = 29;
+  swordState.level = 60;
+  syncDaoTreePointsForRealm(swordState);
+  unlockNodeWithPrereqs(swordState, 'dao_sword_core_t6_0'); // 血魔剑心
+  const swordStats = computeDerivedStats(swordState);
+  swordState.unlockedMaps = ['novice_village', 'bamboo_forest'];
+  startCombatActivity(swordState, 'bamboo_forest', 'wild_boar', true);
+  swordState.currentHp = Math.max(1, Math.round(swordStats.maxHp * 0.3));
+  swordState.combat.monsterHp = DUMMY_HP;
+  swordState.combat.monsterMaxHp = DUMMY_HP;
+  const hpBeforeCrit = swordState.currentHp;
+  tickCombat(swordState, 3.0, () => 0.01); // low rng guarantees hit + crit
+  assert.ok(swordState.currentHp > hpBeforeCrit, '血魔剑心 must leech HP on crit');
+
+  // 4) Agility 三影反杀 (3rd dodge triggers 240% atk strike)
+  const agiState = createInitialGameState('身法基石测试');
+  agiState.realmIndex = 29;
+  agiState.level = 60;
+  syncDaoTreePointsForRealm(agiState);
+  unlockNodeWithPrereqs(agiState, 'dao_agility_core_t6_0'); // 三影反杀
+  agiState.unlockedMaps = ['novice_village', 'bamboo_forest'];
+  startCombatActivity(agiState, 'bamboo_forest', 'wild_boar', true);
+  agiState.combat.monsterHp = DUMMY_HP;
+  agiState.combat.monsterMaxHp = DUMMY_HP;
+  for (let i = 0; i < 3; i += 1) {
+    agiState.combat.playerAttackTimer = 0;
+    agiState.combat.monsterAttackTimer = 10;
+    tickCombat(agiState, 0.01, () => 0.001); // guarantees dodge
+  }
+  assert.ok(agiState.combat.monsterHp < DUMMY_HP, '三影反杀 must strike attacker on 3rd dodge');
+
+  // 5) Offline progression runs smoothly with Dao Tree keystones (no NaN / crash)
+  const offlineState = structuredClone(bladeState);
+  offlineState.currentHp = bladeStats.maxHp;
+  const report = calculateAndApplyOfflineProgress(offlineState, 600, () => 0.5);
+  assert.ok(report !== null, 'Offline progression should return a valid report');
+  assert.ok(Number.isFinite(report.kills) && report.kills >= 0);
+  assert.ok(Number.isFinite(offlineState.currentHp) && offlineState.currentHp > 0);
+});

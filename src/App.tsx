@@ -24,6 +24,7 @@ import { ProgressionViews } from './components/ProgressionViews';
 import { RightSidebar } from './components/RightSidebar';
 import { SkillsCraftingView } from './components/SkillsCraftingView';
 import { TalentsView } from './components/TalentsView';
+import { DaoTreeView } from './components/DaoTreeView';
 import { TitleScreen } from './components/TitleScreen';
 import { UpperRealmView } from './components/UpperRealmView';
 import { NineHeavensView } from './components/NineHeavensView';
@@ -81,6 +82,7 @@ import {
   startCombatActivity,
   stopActivityIfLeavingCombatMap,
 } from './game/systems/combatSystem';
+import { refundDaoNode, resetDaoTree, unlockDaoNode } from './game/systems/daoTreeSystem';
 import {
   advanceGame,
   GAME_SPEED_OPTIONS,
@@ -106,7 +108,7 @@ import {
   sellInventoryItem,
   unequipSlot,
 } from './game/systems/inventorySystem';
-import { getDisplayMap, getVisibleQuests, isModEnabled } from './game/systems/modSystem';
+import { getDisplayMap, getModToggleLockStatus, getVisibleQuests, isModEnabled } from './game/systems/modSystem';
 import { calculateAndApplyOfflineProgress } from './game/systems/offlineSystem';
 import {
   acceptQuest,
@@ -119,6 +121,7 @@ import {
   notifyQuestEvent,
   resolveQuestDestination,
   restAtSafeZone,
+  setActivePet,
   syncUnlockedMaps,
 } from './game/systems/questSystem';
 import {
@@ -331,6 +334,7 @@ type NavTab =
   | 'combat'
   | 'cultivation'
   | 'talents'
+  | 'daoTree'
   | 'chronicle'
   | 'skills'
   | 'crafting'
@@ -373,6 +377,7 @@ const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string }[] = [
   { id: 'combat', label: '挂机战斗', shortLabel: '战斗' },
   { id: 'cultivation', label: '境界修炼', shortLabel: '修炼' },
   { id: 'talents', label: '天赋神通', shortLabel: '神通' },
+  { id: 'daoTree', label: '仙途道树', shortLabel: '道树' },
   { id: 'chronicle', label: '古史人物', shortLabel: '古史' },
   { id: 'skills', label: '生活采集', shortLabel: '采集' },
   { id: 'crafting', label: '工坊制作', shortLabel: '制作' },
@@ -1070,6 +1075,53 @@ export default function App() {
     });
   };
 
+  const handleUnlockDaoNode = (nodeId: string) => {
+    setGameState((prev) => {
+      const next = structuredClone(prev);
+      const res = unlockDaoNode(next, nodeId);
+      showToast(res.message);
+      if (!res.ok) return prev;
+      const nextStats = computeDerivedStats(next);
+      next.currentHp = Math.min(next.currentHp, nextStats.maxHp);
+      next.currentQi = Math.min(next.currentQi, nextStats.maxQi);
+      soundEngine.playClick();
+      latestStateRef.current = next;
+      persistIfFormal(next);
+      return next;
+    });
+  };
+
+  const handleRefundDaoNode = (nodeId: string) => {
+    setGameState((prev) => {
+      const next = structuredClone(prev);
+      const res = refundDaoNode(next, nodeId);
+      showToast(res.message);
+      if (!res.ok) return prev;
+      const nextStats = computeDerivedStats(next);
+      next.currentHp = Math.min(next.currentHp, nextStats.maxHp);
+      next.currentQi = Math.min(next.currentQi, nextStats.maxQi);
+      soundEngine.playClick();
+      latestStateRef.current = next;
+      persistIfFormal(next);
+      return next;
+    });
+  };
+
+  const handleResetDaoTree = () => {
+    setGameState((prev) => {
+      const next = structuredClone(prev);
+      const res = resetDaoTree(next);
+      showToast(res.message);
+      const nextStats = computeDerivedStats(next);
+      next.currentHp = Math.min(next.currentHp, nextStats.maxHp);
+      next.currentQi = Math.min(next.currentQi, nextStats.maxQi);
+      soundEngine.playClick();
+      latestStateRef.current = next;
+      persistIfFormal(next);
+      return next;
+    });
+  };
+
   const handleEquipTitle = (titleName: string | null) => {
     setGameState((prev) => {
       const next = structuredClone(prev);
@@ -1138,14 +1190,25 @@ export default function App() {
   };
 
   const handleToggleModPack = (modId: ModPackId, enabled: boolean) => {
+    const lockPrecheck = getModToggleLockStatus(latestStateRef.current, modId, enabled);
+    if (lockPrecheck.locked) {
+      showToast(lockPrecheck.reason ?? '当前境界已超越真仙，已开启的 Mod 不可再关闭。');
+      soundEngine.playClick();
+      return;
+    }
+    let toggledOk = false;
     setGameState((prev) => {
       const next = structuredClone(prev);
       const res = toggleModPack(next, modId, enabled);
       showToast(res.message);
+      if (!res.ok) {
+        return prev;
+      }
+      toggledOk = true;
       persistIfFormal(next);
       return next;
     });
-    if (!enabled && MOD_ONLY_TABS.has(activeTab)) {
+    if (toggledOk && !enabled && MOD_ONLY_TABS.has(activeTab)) {
       setActiveTab('settings');
     }
     soundEngine.playClick();
@@ -3354,6 +3417,15 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'daoTree' && (
+          <DaoTreeView
+            state={gameState}
+            onUnlockNode={handleUnlockDaoNode}
+            onRefundNode={handleRefundDaoNode}
+            onResetTree={handleResetDaoTree}
+          />
+        )}
+
         {activeTab === 'chronicle' && pzModEnabled && (
           <ChronicleView
             state={gameState}
@@ -3440,7 +3512,8 @@ export default function App() {
             }}
             onSelectPet={(petId) => {
               mutateGame((d) => {
-                d.pets.activePetId = petId;
+                const res = setActivePet(d, petId);
+                if (!res.ok && res.reason) showToast(res.reason);
               });
             }}
             onUpdateSettings={handleUpdateSettings}
