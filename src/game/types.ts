@@ -117,6 +117,8 @@ export interface DerivedStats {
   v11CorruptionResist: number;     // 0..0.50 cap
   v11WeirdDmgBonus: number;        // extra damage multiplier vs V11 weird entities
   v11CorruptionPenaltyMult: number;// 1.0 when clear, decreases at higher corruption tiers
+  /** Volume 12 R29 panel multiplier breakdown (optional; only populated when V12 active at R29) */
+  v12Breakdown?: Volume12PanelBreakdown;
   // 仙途道树 (Dao Tree) derived metrics — optional for backward compatibility
   daoKeystones?: DaoKeystoneFlag[];
   daoHpRegenPctPerSec?: number;     // 每秒回复最大气血比例
@@ -125,6 +127,27 @@ export interface DerivedStats {
   daoExecuteThreshold?: number;     // 斩杀阈值加成 (加到 35% 基线)
   daoIgnoreEnemyPen?: number;       // 抵抗敌方穿透 (0..0.6)
   daoIgnoreEnemyTrueHit?: number;   // 抵抗敌方必中 (0..0.6)
+}
+
+export interface Volume12PanelBreakdown {
+  active: boolean;
+  stageId: Volume12R29StageId;
+  xiandiSubStage: Volume12XiandiInternalSubStage;
+  jidaoSubStage: Volume12JidaoSubStage;
+  mRealm: number;
+  mGear: number;
+  mSys: number;
+  v12Multiplier: number;
+  basePanel: { atk: number; def: number; maxHp: number };
+  v11FixedDelta: { atk: number; def: number; maxHp: number };
+  finalPanel: { atk: number; def: number; maxHp: number };
+  c05PrimordialBonus?: {
+    atk: number;
+    def: number;
+    maxHp: number;
+    allocated: { attack: number; defense: number; health: number };
+  };
+  snapshotStatus: 'captured' | 'missing_safe_zero' | 'non_v12';
 }
 
 export interface SpiritRootEntry {
@@ -152,6 +175,13 @@ export type BossCategory =
   | 'xiandi'
   | 'jidao'
   | 'beyond_jidao';
+
+/** Volume 12 dedicated boss classification isolated from base JIDAO_TIER counters & marrows */
+export type Volume12BossCategory =
+  | 'v12_ancestor'
+  | 'v12_ten_fiend'
+  | 'v12_anlan'
+  | 'v12_netherworld';
 
 export type TalentTier = 'R' | 'SR' | 'SSR' | 'UR' | 'EX' | 'EX+' | 'EX++' | 'EX+++' | 'UEX';
 
@@ -373,6 +403,8 @@ export interface ItemDefinition {
     weirdDmgPct?: number;        // e.g. 0.12 (+12% damage vs V11 weird entities)
     sourceAffinityPct?: number;  // e.g. 0.08 (+8% source refinement / essence gain)
   };
+  /** Optional Volume 12 structural gear tier resonance (1..3), independent of flat baseStats */
+  v12GearResonanceTier?: 1 | 2 | 3;
   // Consumable fields
   consumeEffect?: {
     healHp?: number;
@@ -458,6 +490,9 @@ export interface CraftingRecipe {
   outputQty: number;
   categoryLabel: string;
   modId?: ModPackId;
+  requiredV12Authority?: Volume12AuthorityLevel;
+  requiredV12PlotFlags?: readonly string[];
+  requiredV12CoreReturnVerified?: boolean;
 }
 
 export type MonsterTier = 'normal' | 'elite' | 'boss' | 'treasure';
@@ -489,6 +524,15 @@ export interface BossSkillDefinition {
 }
 
 export interface BossPhaseDefinition {
+  playerOutputDebuff?: {
+    cycleSec: number;
+    durationSec: number;
+    baseDropRatio: number;
+    activeWhileShieldOnly?: boolean;
+    startImmediately?: boolean;
+    label: string;
+  };
+  periodicHeal?: { cycleSec: number; hpRatio: number; label: string };
   phaseIndex: number;
   name: string;
   /** Phase triggers when HP% drops to or below this ratio (1.0 for initial phase, e.g. 0.7 / 0.4 / 0.15) */
@@ -503,6 +547,8 @@ export interface BossPhaseDefinition {
   shieldHpRatio?: number;
   /** Temporary invulnerability window in seconds upon entering this phase */
   invulnerableSec?: number;
+  /** Optional percentage of monster maxHp healed upon entering this phase */
+  onEnterHealRatio?: number;
   /** Direct v11Corruption burst applied upon phase transition */
   onEnterCorruptionGain?: number;
   onEnterNarrative?: string;
@@ -510,6 +556,11 @@ export interface BossPhaseDefinition {
 }
 
 export interface BossPhaseRuntimeState {
+  mechElapsedSec?: number;
+  periodicHealTimerSec?: number;
+  channelTotals?: {
+    hpDamage: number; shieldDamage: number; periodicHeal: number; revivalHeal: number; revivals: number;
+  };
   monsterId: string;
   currentPhaseIndex: number;
   currentPhaseName: string;
@@ -557,6 +608,8 @@ export interface MonsterDefinition {
   bossCategory?: BossCategory;
   /** When true, prevents resolveBossCategory from mapping this Boss into breakthrough kills/marrows */
   excludeFromBossCategory?: boolean;
+  /** Optional Volume 12 boss classification for dedicated tracking (e.g. v12_ancestor; null marks explicit non-ancestor) */
+  v12BossCategory?: Volume12BossCategory | null;
   bossRealmLabel?: string;
   isSpecialBoss?: boolean;
   element?: ElementType;
@@ -577,6 +630,14 @@ export interface MonsterDefinition {
   onDefeatPlotFlags?: string[];
   /** Marks Volume 11 weird-origin enemies affected by V11 weirdDmgBonus & independent curve */
   isV11WeirdEntity?: boolean;
+  /** Marks Volume 12 plateau enemies/bosses preserving exact Gemini numerical specs without R00-R29 rescaling */
+  isV12PlateauEntity?: boolean;
+  /** Marks Volume 12 CONTENT-06 endgame enemies/bosses bypassing legacy global monster calibration (ANC-01) */
+  isV12C06Entity?: boolean;
+  /** Optional Volume 12 special boss mechanic summary label */
+  v12MechanismTag?: string;
+  /** Marks newly registered bosses whose runtime mechanics are deferred to a specific IMPL stage (blocked until cleared) */
+  pendingMechanicStage?: 'IMPL-A' | 'IMPL-B' | 'IMPL-C';
   /** Volume 11 weird-damage resistance (0..0.75) reducing player weirdDmgBonus effectiveness on Bosses/elites */
   v11WeirdDmgResist?: number;
   /** Volume 11 multi-phase Boss soft per-hit damage compression threshold as fraction of maxHp */
@@ -691,7 +752,16 @@ export interface MapDefinition {
     | 'dam_beyond'
     | 'dark_land'
     | 'ultimate_ancient_land'
-    | 'above_heavens';
+    | 'above_heavens'
+    | 'v12_soul_river'
+    | 'v12_emperor_tomb'
+    | 'v12_four_poles'
+    | 'v12_plateau_periphery'
+    | 'v12_plateau_buffer'
+    | 'v12_plateau_core'
+    | 'v12_c06_eternal_worlds'
+    | 'v12_dark_altar'
+    | 'v12_ancient_netherworld';
   regionOrder?: number;
   regionTheme?: string;
   /** Macro world hierarchy path (e.g. ['九天十地', '边荒区域', '帝关']) */
@@ -710,6 +780,16 @@ export interface MapDefinition {
   v11SafeHub?: boolean;
   /** Volume 11 read-only power anchor */
   v11PowerAnchor?: V11PowerAnchor;
+  /** Volume 12 official map code (e.g. 'XII-01', 'XII-H01') */
+  v12MapCode?: string;
+  /** Volume 12 independent corruption rate R (points per minute) */
+  v12CorruptionRatePerMin?: number;
+  /** Volume 12 base environmental multiplier M (default 1.0) */
+  v12CorruptionEnvMult?: number;
+  /** Volume 12 map group allows free return to unlocked periphery/buffer/netherworld maps */
+  v12AllowFreeReturn?: boolean;
+  /** Volume 12 non-repeatable boss/map role summary */
+  v12MapRole?: 'main_channel' | 'periphery' | 'buffer' | 'core' | 'dark_altar' | 'netherworld';
 }
 
 export type TechniqueCategory = 'external' | 'internal' | 'movement' | 'fiveElement' | 'spell';
@@ -924,6 +1004,13 @@ export interface AchievementDefinition {
 }
 
 export type ActiveActivity =
+  | { type: 'exploration'; nodeId: string; mapId: string }
+  | {
+      type: 'c06_purification_idle';
+      zoneId: Volume12C06PurificationZoneId;
+      mapId: Volume12C06MapId;
+      startedAt: number;
+    }
   | { type: 'idle' }
   | {
       type: 'combat';
@@ -931,6 +1018,8 @@ export type ActiveActivity =
       monsterId: string;
       targetTier: MonsterTier;
       autoContinue: boolean;
+      /** IMPL-D: 三世铜棺之主当前挑战档位（1~4） */
+      copperCoffinTier?: Volume12C06CopperCoffinTier;
     }
   | {
       type: 'gathering';
@@ -949,6 +1038,225 @@ export type ActiveActivity =
       mode: 'mortalMeditation' | 'spiritAbsorption' | 'qiBreathingTrain' | 'fiveElementsTrain';
     };
 
+export interface CombatC03RevivalState {
+  classId: string;
+  highestUnlockedTier: 'R0' | 'R1' | 'R2' | 'R3' | 'R4';
+  maxRevivals: number;
+  revivesUsed: number;
+  healRatio: number;
+  recondenseSec: number;
+  recondensingRemainingSec: number;
+  lastRevivalHealAmount: number;
+}
+
+export interface CombatC03MechState {
+  monsterId: string;
+  elapsedSec: number;
+  prepSnapshot: {
+    individualPrepActive: boolean;
+    p08Active: boolean;
+    p09Active: boolean;
+    effectivePrepMultiplier: number;
+    xiandiPhase2AtkMult?: number;
+    jidaoRegenShieldHpRatio?: number;
+    jidaoMarkAtkPctPerLayer?: number;
+  };
+  stacks: number;
+  effectiveAttackCount: number;
+  specialAttackPending: boolean;
+  specialAttackCount: number;
+  domainRemainingSec: number;
+  playerOutputSuppressRemainingSec: number;
+  playerOutputSuppressRatio: number;
+  playerDefSuppressRemainingSec: number;
+  playerDefSuppressRatio: number;
+  godStoneSuppressTimerSec: number;
+  godStoneSuppressIntervalSec: number;
+  godStoneShieldTriggered: boolean;
+  godStoneShieldBroken: boolean;
+  kunpengForm?: 'taiyin' | 'taiyang';
+  kunpengFormTimerSec: number;
+  trueDragonShieldTriggered: boolean;
+  trueDragonBerserkTriggered: boolean;
+  phoenixNirvanaUsed: boolean;
+  qilinHealTimerSec: number;
+  qilinPhase2Entered: boolean;
+  qilinPhase2SuppressClockSec: number;
+  thunderPhase2Entered: boolean;
+  thunderMode?: 'charge' | 'burst';
+  thunderTimerSec: number;
+  guThreshold60Used: boolean;
+  guThreshold25Used: boolean;
+  guRewindCount: number;
+  nineLeafPhase2Entered: boolean;
+  anlanRegenShieldTimerSec: number;
+  anlanRegenShieldSuccessCount: number;
+  shieldHp: number;
+  shieldMaxHp: number;
+  periodicTriggerCount: number;
+  healTriggerCount: number;
+  totalHealAmount: number;
+}
+
+export interface CombatC04MechPrepSnapshot {
+  k03Cleared: boolean;
+  side03Cleared: boolean;
+  k05Partial2Cleared: boolean;
+  k05FullCleared: boolean;
+  k06Partial2Cleared: boolean;
+  k06FullCleared: boolean;
+  k09Cleared: boolean;
+  k10Cleared: boolean;
+  activePrepLabels: string[];
+}
+
+export interface CombatC04MechState {
+  monsterId: string;
+  elapsedSec: number;
+  prepSnapshot: CombatC04MechPrepSnapshot;
+  effectiveAttackCount: number;
+  totalHealAmount: number;
+  totalHealMaxHpRatio: number;
+  healTriggerCount: number;
+  periodicElapsedSec: number;
+  periodicTriggerCount: number;
+  playerOutputSuppressRemainingSec: number;
+  playerOutputSuppressRatio: number;
+  playerHealSuppressRemainingSec: number;
+  playerHealSuppressRatio: number;
+  stacks: number;
+  specialAttackPending: boolean;
+  specialAttackCount: number;
+  revivesUsed: number;
+  maxRevivals: number;
+  reviveHpRatio: number;
+  recondenseSec: number;
+  recondensingRemainingSec: number;
+  lastRevivalHealAmount: number;
+  voidForm?: 'void' | 'solid';
+  voidFormRemainingSec: number;
+  reversalTriggered: boolean;
+  erosionTriggerCount: number;
+  totalRawErosionApplied: number;
+  totalNetErosionApplied: number;
+  shieldHp: number;
+  shieldMaxHp: number;
+  shieldsGeneratedCount: number;
+  wardenResonanceStacks: number;
+  wardenAtkMult: number;
+  wardenDmgTakenMult: number;
+  palaceEmperorAtkMult: number;
+  palaceEmperorDmgTakenMult: number;
+  echoPhase?: 'condense' | 'suppress' | 'unstable';
+  echoPhaseRemainingSec: number;
+  echoSuppressEntryCount: number;
+  lastEchoCycleIndex: number;
+}
+
+export interface CombatC05MechPrepSnapshot {
+  k02Cleared: boolean;
+  k04Cleared: boolean;
+  k05Cleared: boolean;
+  k06Cleared: boolean;
+  k07Cleared: boolean;
+  activePrepLabels: string[];
+}
+
+/** CONTENT-05 IMPL-B: dedicated runtime state for altar protector & ten ancestors (isolated from C03/C04). */
+export interface CombatC05MechState {
+  monsterId: string;
+  elapsedSec: number;
+  prepSnapshot: CombatC05MechPrepSnapshot;
+  effectiveAttackCount: number;
+  lastPhaseIndex: number;
+  // Altar protector (3-stage mechanic state)
+  protectorPhase: number;
+  intentStacks: number;
+  darkMarkRemainingSec: number;
+  darkMarkTimerSec: number;
+  darkMarkTriggers: number;
+  protectorFinalShieldUsed: boolean;
+  // Shared finite shield
+  shieldHp: number;
+  shieldMaxHp: number;
+  shieldTriggersUsed: number;
+  // Shared finite heal budget
+  totalHealAmount: number;
+  totalHealMaxHpRatio: number;
+  healTriggersUsed: number;
+  healPoints: number;
+  // Timed suppression windows
+  playerOutputSuppressRemainingSec: number;
+  playerOutputSuppressRatio: number;
+  playerHealSuppressRemainingSec: number;
+  playerHealSuppressRatio: number;
+  // Stacks / special attack
+  stacks: number;
+  decayRemainingSec: number;
+  specialPending: boolean;
+  specialAttackCount: number;
+  energySec: number;
+  periodicTimerSec: number;
+  periodicTriggers: number;
+  domainRemainingSec: number;
+  // Mingyan in-combat finite revival
+  reviveUsed1: boolean;
+  reviveUsed2: boolean;
+  revivesUsed: number;
+  // Xue unified corruption pulse
+  corruptionPulseTimerSec: number;
+  corruptionPulseCount: number;
+  totalRawErosion: number;
+  totalNetErosion: number;
+  // Chaoji void/solid
+  yinYangForm: 'void' | 'solid';
+  yinYangRemainingSec: number;
+  yinYangCycles: number;
+  // Kuihuang
+  kuihuangPhase: number;
+  kuihuangP1ShieldUsed: boolean;
+  kuihuangCounterTimerSec: number;
+  kuihuangCounterUsed: number;
+}
+
+export interface CombatC05TerminalPrepSnapshot {
+  k08Cleared: boolean;
+  k09Cleared: boolean;
+  k10Cleared: boolean;
+  activePrepLabels: string[];
+}
+
+/** IMPL-D: 高原意识四阶段/四源祭柱削弱专用运行时状态（独立于 C03/C04 与 11 位 Boss 的 c05Mech） */
+export interface CombatC05TerminalMechState {
+  monsterId: string;
+  prepSnapshot: CombatC05TerminalPrepSnapshot;
+  elapsedSec: number;
+  phaseIndex: number;
+  condensationTimerSec: number;
+  condensationRemainingSec: number;
+  condensationTriggers: number;
+  resonanceTimerSec: number;
+  resonancePulseCount: number;
+  totalRawErosion: number;
+  totalNetErosion: number;
+  suppressionTimerSec: number;
+  suppressionRemainingSec: number;
+  suppressionTriggers: number;
+  finalCounterUsed: number;
+  finalCounterMax: number;
+  finalCounterTimerSec: number;
+  totalFinalCounterDamage: number;
+  healTriggersUsed: number;
+  totalHealAmount: number;
+  totalHealMaxHpRatio: number;
+  shieldTriggersUsed: number;
+  phaseShieldApplied: number[];
+  phaseHealApplied: number[];
+  windowCloseShieldCount: number;
+  windowCloseRepairTotal: number;
+  windowCloseCounterTotal: number;
+}
+
 export interface CombatRuntimeState {
   activeMonsterId: string | null;
   monsterHp: number;
@@ -965,8 +1273,109 @@ export interface CombatRuntimeState {
   sessionCopper: number;
   /** Active multi-phase Boss runtime state (undefined for single-phase / V1-V10 monsters) */
   bossPhaseState?: BossPhaseRuntimeState;
+  /** IMPL-B C03 finite revival ephemeral runtime state */
+  c03Revival?: CombatC03RevivalState;
+  /** IMPL-B C03 Ten Fiends & Anlan independent mechanics ephemeral runtime state */
+  c03Mech?: CombatC03MechState;
+  /** IMPL-B C04 Core Five Maps 13 Boss independent mechanics ephemeral runtime state */
+  c04Mech?: CombatC04MechState;
+  /** IMPL-B CONTENT-05 altar protector & ten ancestors dedicated runtime state (isolated from C03/C04) */
+  c05Mech?: CombatC05MechState;
+  /** IMPL-D: 高原意识终局战斗运行时状态（四阶段机制/准备快照） */
+  c05TerminalMech?: CombatC05TerminalMechState;
+  /** IMPL-B: CONTENT-06 四尊净化区域首领独立运行时状态（完全隔离于 C03/C04/C05） */
+  c06Mech?: CombatC06BossMechState;
+  /** IMPL-D: 三世铜棺之主四档独立试炼运行时状态（开战重算并固化快照，退战/死亡/读档清空） */
+  c06CopperCoffin?: CombatC06CopperCoffinState;
   /** 仙途道树 keystone runtime counters (ephemeral, optional for old saves) */
   daoRuntime?: DaoCombatRuntime;
+}
+
+export interface CombatC06BossMechState {
+  monsterId: Volume12C06RegionBossId;
+  /** 当前阶段（Boss 1/2/3 默认 1~2/3，Boss 4 明确 1/2/3） */
+  phase: 1 | 2 | 3;
+  phaseTriggers: number;
+  /** 有限护盾当前剩余值与触发计数（Boss 1: 60%血触发1次12%最大生命护盾） */
+  shieldHp: number;
+  shieldTriggers: number;
+  totalShieldGenerated: number;
+  /** 有限回血触发计数与累计回血（Boss 2: 50%触发1次8%；Boss 4: 40%触发1次12%） */
+  healTriggers: number;
+  totalHealAmount: number;
+  /** 周期性机制计时器（Boss 1 黑暗脉冲 15s / Boss 2 压制 18s / Boss 3 反击 20s） */
+  cycleTimerSec: number;
+  /** 玩家输出压制剩余秒数与比例（Boss 2: 15% 持续 5s） */
+  playerOutputSuppressRemainingSec: number;
+  playerOutputSuppressRatio: number;
+  totalPlayerSuppressSec: number;
+  /** 首领法则压制减伤剩余秒数与比例（Boss 3: 20% 8s / Boss 4: 18% 8s） */
+  bossDamageReductionRemainingSec: number;
+  bossDamageReductionRatio: number;
+  totalBossSuppressSec: number;
+  /** 已触发的血量阈值标记（如 ['70', '35']） */
+  triggeredThresholds: string[];
+  /** 有限反击次数（Boss 3 至多 3 次，绝不递归触发） */
+  counterTriggers: number;
+  /** Boss 1 黑暗脉冲触发次数 */
+  pulseTriggers: number;
+  /** 累计战斗运行秒数 */
+  elapsedCombatSec: number;
+}
+
+export interface CombatC06CopperCoffinState {
+  monsterId: 'special_boss_copper_coffin_lord';
+  tier: Volume12C06CopperCoffinTier;
+  tierCode: 'I' | 'II' | 'III' | 'IV';
+  tierName: string;
+  entryMapId: 'endgame_beyond_jidao_domain' | 'map_v12_c06_exb01_copper_coffin_arena';
+  startedAt: number;
+  /** 开战瞬间从实时 GameState 重算并固化的不可变准备快照（严禁战斗中动态重算） */
+  prepSnapshot: Volume12C06CopperCoffinPrepSnapshot;
+  /** 冻结四档静态战斗属性快照（绝无动态 Boss 膨胀） */
+  frozenStats: Readonly<{
+    hp: number;
+    atk: number;
+    def: number;
+    attackSpeed: number;
+    hitRate: number;
+    dodgeRate: number;
+    ignoreDefRate: number;
+    ignoreDodgeRate: number;
+    critDmgReduction: number;
+  }>;
+  /** 当前阶段（I=1, II=1~2, III=1~3, IV=1~4），单调递增、回血绝不回退 */
+  phase: 1 | 2 | 3 | 4;
+  phaseTransitions: number;
+  /** 单调一次性阈值账本（含 phase/shield/heal/finalBoost 标记），绝不因回血重触发 */
+  triggeredThresholds: string[];
+  /** 有限护盾当前剩余值与统计 */
+  shieldHp: number;
+  shieldTriggers: number;
+  totalShieldGenerated: number;
+  /** 有限回血统计（II 档 55% 一次；IV 档 25% 一次） */
+  healTriggers: number;
+  totalHealAmount: number;
+  /** 终段攻击增幅（III 档 +15%，IV 档 +25%，仅终段一次） */
+  finalStageAtkBoostApplied: boolean;
+  finalStageAtkBoostPct: number;
+  /** 周期机制计时器与生效状态 */
+  outputSuppressTimerSec: number;
+  outputSuppressRemainingSec: number;
+  outputSuppressRatio: number;
+  outputSuppressTriggers: number;
+  recoverySuppressTimerSec: number;
+  recoverySuppressRemainingSec: number;
+  recoverySuppressRatio: number;
+  recoverySuppressTriggers: number;
+  quakeTimerSec: number;
+  quakeTriggers: number;
+  counterTimerSec: number;
+  counterTriggers: number;
+  totalCounterDamage: number;
+  elapsedCombatSec: number;
+  /** 按冻结机制名称统计的触发次数 */
+  triggerCounts: Record<string, number>;
 }
 
 export interface DaoCombatRuntime {
@@ -1193,6 +1602,11 @@ export type PuzzleType =
   | 'multistage';
 
 export interface PuzzleStageConfig {
+  id?: string;
+  stageFlag?: string;
+  wrongFeedback?: string;
+  successFeedback?: string;
+  evidenceNote?: string;
   title?: string;
   prompt: string;
   mode: 'select' | 'sequence' | 'elements' | 'combine';
@@ -1251,6 +1665,8 @@ export interface ExplorationNpcDialogueConfig {
 }
 
 export interface ExplorationNodeDefinition {
+  requiredQuestStarted?: string;
+  encounterReplies?: Record<string, string>;
   id: string;
   mapId: string;
   subAreaId?: string;
@@ -1278,6 +1694,10 @@ export interface ExplorationNodeDefinition {
   targetNpcId?: string;
   npcDialogue?: ExplorationNpcDialogueConfig;
   observationDurationSec?: number;
+  repeatRewards?: {
+    copper: number;
+    items: { itemId: string; count: number | [number, number]; chance?: number }[];
+  };
   cooldownSec?: number;
   /** C-class hidden gate: entry only appears after ALL A+B nodes on this map are completed */
   requireMapABComplete?: boolean;
@@ -1295,6 +1715,8 @@ export interface ExplorationNodeDefinition {
     randomStatBonusPct?: number;
   };
   isOriginalExtension?: boolean;
+  skipV12StatSnapshotBonus?: boolean;
+  requiredAuthority?: Volume12AuthorityLevel;
   modId?: ModPackId;
 }
 
@@ -3698,6 +4120,946 @@ export interface AboveHeavensState {
   logs: AboveHeavensLogEntry[];
 }
 
+/** 0 = 仙帝境 (base R29), 1..9 = 半步祭道一重..九重, 10 = 祭道境 (breakthrough criteria remain configurable/unfrozen) */
+export type Volume12R29InternalTier = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+
+/** 仙帝 R29.0 内部沉淀子阶段（不突破 30 境上限，映射至半步祭道一重前置） */
+export type Volume12XiandiInternalSubStage = 'entry' | 'refined' | 'peak';
+
+/** 祭道境三阶段细分（初成、稳固、深耕，严禁合并为单一普通阶段） */
+export type Volume12JidaoSubStage = 'none' | 'initial' | 'steady' | 'deep';
+
+export type Volume12R29PhaseCategory = 'xiandi_internal' | 'half_step_jidao' | 'jidao';
+
+/** 权威结构化 R29 内部阶段标识（单向递增，禁止仅凭展示文案判定真实突破） */
+export type Volume12R29StageId =
+  | 'r29_xiandi_internal'
+  | 'r29_half_jidao_1'
+  | 'r29_half_jidao_2'
+  | 'r29_half_jidao_3'
+  | 'r29_half_jidao_4'
+  | 'r29_half_jidao_5'
+  | 'r29_half_jidao_6'
+  | 'r29_half_jidao_7'
+  | 'r29_half_jidao_8'
+  | 'r29_half_jidao_9'
+  | 'r29_jidao_initial'
+  | 'r29_jidao_steady'
+  | 'r29_jidao_deep';
+
+/** 第十二卷 P0–P10 权威等级（严格可校验枚举） */
+export type Volume12AuthorityLevel =
+  | 'P0'
+  | 'P1'
+  | 'P2'
+  | 'P3'
+  | 'P4'
+  | 'P5'
+  | 'P6'
+  | 'P7'
+  | 'P8'
+  | 'P9'
+  | 'P10';
+
+/** 第十二卷受 P0–P10 权限保护的核心操作域 */
+export type Volume12AuthorityOperationDomain =
+  | 'map_travel'
+  | 'r29_breakthrough'
+  | 'research_action'
+  | 'exploration_node'
+  | 'puzzle'
+  | 'quest'
+  | 'boss_combat'
+  | 'altar_final'
+  | 'equipment_strengthening';
+
+export interface Volume12AuthorityTransitionRecord {
+  from: Volume12AuthorityLevel;
+  to: Volume12AuthorityLevel;
+  timestamp: number;
+  kind: 'advance' | 'fail_closed_reconcile';
+  reason: string;
+}
+
+export type Volume12ResearchTrackKey = 'consciousness' | 'primordial' | 'revival';
+
+/** 三条原初研究数值进度（各自严格限制在 0..100） */
+export interface Volume12ResearchProgress {
+  consciousnessPct: number;
+  primordialPct: number;
+  revivalPct: number;
+  /** 破入祭道境时保留的研究最低下限快照（如 >=75%），严禁自动补满 100% */
+  lockedBeforeJidaoPctFloor?: number;
+}
+
+/** V11 既有加成在 R29.0 仙帝裸面板的固定绝对值快照兼容结构（Batch 2 接入数值管线，严禁参与 M_realm/M_gear/M_sys 复利） */
+export interface Volume12V11BaselineSnapshot {
+  capturedAtR29Tier0: boolean;
+  fixedAtkDelta: number;
+  fixedDefDelta: number;
+  fixedMaxHpDelta: number;
+  source: 'r29_bare_panel_anchor';
+}
+
+export type Volume12ChapterKey =
+  | 'soul_river'
+  | 'emperor_tomb'
+  | 'four_poles'
+  | 'plateau_periphery'
+  | 'plateau_buffer'
+  | 'plateau_core'
+  | 'dark_altar'
+  | 'ancient_netherworld';
+
+export type Volume12EndingType =
+  | 'none'
+  | 'seal_darkness'
+  | 'shatter_origin'
+  | 'fall_ominous'
+  | 'corruption_ending';
+
+export type Volume12BadEndingEvidenceKind =
+  | 'online_corruption_100'
+  | 'legacy_fall_ominous_migrated'
+  | 'legacy_corruption_100_normalized';
+
+export type Volume12LegacyFallOminousSource =
+  | 'dual_fall_ominous_markers'
+  | 'flag_v12_ending_fall_ominous'
+  | 'ending_reached_fall_ominous'
+  | 'ending_history_fall_ominous'
+  | '3a3_2_r1_legacy_triad';
+
+export type Volume12LegacyOriginMarker =
+  | 'flag_v12_ending_fall_ominous'
+  | 'ending_reached_fall_ominous'
+  | 'ending_history_fall_ominous'
+  | 'legacy_3a3_2_r1_bad_ending'
+  | 'v12Corruption>=95'
+  | 'endingLocked'
+  | 'endingReached'
+  | 'flag_v12_ending_corruption';
+
+export interface Volume12LegacyMigrationProvenance {
+  sourceType: Volume12LegacyFallOminousSource;
+  /** 仅当存在真实可恢复的历史实测侵蚀值 (0..100) 时记录；绝不人为伪造 95 或填充推测值 */
+  historicalCorruptionAtMigration?: number;
+  /** 迁移时确实观察到的原始遗留来源标记列表（绝不伪造写入迁移产物） */
+  preservedOriginMarkers: readonly Volume12LegacyOriginMarker[];
+  migratedAt: number;
+}
+
+export interface Volume12BadEndingEvidence {
+  kind: Volume12BadEndingEvidenceKind;
+  /** online_corruption_100 / legacy_corruption_100_normalized 必为 100；legacy_fall_ominous_migrated 为实测值 (0..100) */
+  corruptionAtTrigger: number;
+  triggerMapId: string | null;
+  triggeredAt: number;
+  reason: string;
+  /** 仅 kind === 'legacy_fall_ominous_migrated' 时必填且受严格校验 */
+  legacyMigrationProvenance?: Volume12LegacyMigrationProvenance;
+}
+
+export interface Volume12AltarFinalBattleState {
+  /** Only true after player explicitly triggers final altar combat in XII-24; entering XII-22 NEVER auto-locks */
+  active: boolean;
+  route: 'force' | 'sages' | null;
+  /** Four primordial source nodes in XII-24 (destroyed = false) */
+  nodesRemaining: [boolean, boolean, boolean, boolean];
+  nodeHp: [number, number, number, number];
+  /** Active source-break window duration in seconds (0 = shielded 99.9%) */
+  sourceBreakWindowSec: number;
+  interferenceBlocked: boolean;
+  ancestorsTerminated: boolean;
+  retreatCount: number;
+  triggeredAt: number | null;
+  previousSafeReturnMapId?: string;
+  /** Batch 1 groundwork: XII-24 final combat ancestor defeat & interactive actor flags (enforced in Batch 4) */
+  tenAncestorsDefeatedInFinal?: boolean;
+  playerDeliveredFinalShatter?: boolean;
+  /** Batch 4-B: XII-24 source-break window extension & sage reopen guards */
+  nodeWindowExtended?: [boolean, boolean, boolean, boolean];
+  sageReopenUsedCount?: number;
+  sageReopenEventIds?: string[];
+  windowReopenCooldownSec?: number;
+  windowLastTickAt?: number | null;
+  windowCloseCounterCount?: number;
+}
+
+export interface Volume12AncestorRecord {
+  suppressedCount: number;
+  /** IMPL-C: 真实合法复生观察次数（仅由复生周期到期协调增加；首杀/重复击败不增加） */
+  revivalObservedCount: number;
+  permanentlyTerminated: boolean;
+  /** IMPL-C: 2 = 新生命周期语义；缺失/1 = 旧档语义（旧 revivalObservedCount 迁移为 legacyRevivalObservedCount） */
+  lifecycleVersion?: number;
+  legacyRevivalObservedCount?: number;
+  /** IMPL-C: 旧档迁移基线（旧压制周期不产生新的观察事件） */
+  baselineSuppressedCount?: number;
+  revivalObservedCycle?: number;
+  lastSuppressionAt?: number;
+  lastObservedRespawnKey?: number;
+  permanentlyTerminatedAt?: number;
+}
+
+export interface Volume12AncestorRevivalEvent {
+  eventId: string;
+  ancestorId: string;
+  cycle: number;
+  timestamp: number;
+  source: 'runtime_reconcile';
+}
+
+export interface Volume12DaoTraceOverflowRecord {
+  sourceId: string;
+  overflowAmount: number;
+  recordedAt: number;
+  settledVia: 'online' | 'offline';
+}
+
+export interface Volume12State {
+  xiiRelics?: Record<string, {
+    itemId: string; code: string; channel: 'soul_river' | 'emperor_tomb' | 'four_poles';
+    acquiredAt: number; sourceId: string;
+  }>;
+  xiiCollectionAchievements?: Record<string, { unlockedAt: number; rewarded: boolean }>;
+  enteredAt: number | null;
+  /** R29 internal stage skeleton: 0 = 仙帝境, 1..9 = 半步祭道一重..九重, 10 = 祭道境 */
+  r29InternalTier: Volume12R29InternalTier;
+  /** Batch 1: 权威结构化 R29 内部阶段 ID（不改变 realmIndex === 29） */
+  r29StageId?: Volume12R29StageId;
+  /** Batch 1: R29.0 仙帝内部沉淀子阶 */
+  xiandiInternalSubStage?: Volume12XiandiInternalSubStage;
+  /** Batch 1: 祭道三阶段细分（初成/稳固/深耕；r29InternalTier < 10 时恒为 'none'） */
+  jidaoSubStage?: Volume12JidaoSubStage;
+  /** Batch 1: 道痕感悟值（严格 0..150） */
+  daoTraceInsight?: number;
+  /** Batch 1: 已记录道痕采集来源 ID（去重防重复刷取） */
+  daoTraceSourcesRecorded?: string[];
+  /** Batch4-D-A: 道痕 150 封顶后单向溢出余痕幂等账本（不追溯补发、不反兑道痕） */
+  daoTraceOverflowSourcesRecorded?: Volume12DaoTraceOverflowRecord[];
+  /** Batch 1: P0–P10 权威等级 */
+  authorityLevel?: Volume12AuthorityLevel;
+  /** Batch 3A2: P0–P10 单向权限跃迁与 Fail-Closed 收敛审计记录 */
+  authorityHistory?: Volume12AuthorityTransitionRecord[];
+  /** Batch 1: 三条原初研究数值进度条（各自 0..100） */
+  researchProgress?: Volume12ResearchProgress;
+  /** Batch 3A1: 已记录的自然研究产出源 ID（去重防重复发放） */
+  researchSourcesRecorded?: string[];
+  /** Batch 3A1: 主动耗材研究动作执行次数记录（防超限与防重复扣除） */
+  researchActionCounts?: Record<string, number>;
+  /** All 3 main channels required before opening XII-10 */
+  completedChannels: {
+    soulRiver: boolean;
+    emperorTomb: boolean;
+    fourPoles: boolean;
+  };
+  /** Independent Volume 12 corruption meter (0..100; offline hard cap 60; online bad ending === 100) */
+  v12Corruption: number;
+  v12CorruptionLastSettledAt: number | null;
+  /** 3A4-2-A: 最近一次 V12 侵蚀水位线来源诊断标记（不参与侵蚀计算与终局判定） */
+  v12CorruptionLastSettledSource?: 'online' | 'offline' | null;
+  /** Primordial matter L1..L4 & ending research state */
+  primordialResearch: {
+    l1Fragments: number;
+    l2HighDensitySamples: number;
+    plateauConsciousnessStudied: boolean;
+    revivalMechanismCracked: boolean;
+    altarNodesLocated: boolean;
+    consciousnessInterferenceBlocked: boolean;
+    netherworldEvidenceFound: boolean;
+    studiedNodes: string[];
+  };
+  anlanState: {
+    xiandiDefeated: boolean;
+    enteredMist: boolean;
+    jidaoDefeated: boolean;
+    darkMarkObtained: boolean;
+    altarProtectorCleared: boolean;
+  };
+  tenFiendsDefeated: string[];
+  ancestorsTracker: Record<string, Volume12AncestorRecord>;
+  /** IMPL-C: 合法复生重新出现事件（每压制周期最多一次；由 reconcileV12AncestorRevival 写入） */
+  v12AncestorRevivalEvents?: Volume12AncestorRevivalEvent[];
+  altarFinalBattle: Volume12AltarFinalBattleState;
+  endingReached: Volume12EndingType;
+  /** Batch 1 groundwork: 结局演进历史与终局锁（seal_darkness -> shatter_origin 单向可升级，真/坏结局不可逆） */
+  endingHistory?: Volume12EndingType[];
+  endingLocked?: boolean;
+  badEndingLockedReason?: string | null;
+  /** 3A4-1: 结构化坏结局权威锁定凭证（在线 100 / 历史 100 归一化 / legacy 迁移） */
+  badEndingEvidence?: Volume12BadEndingEvidence | null;
+  /** 3A4-1: 当存档证据存在矛盾或不可验证时的只读隔离原因（仅运行时/隔离保护） */
+  authorityConflictReason?: string | null;
+  /** True Ending grants challenge prerequisite for 【祭道之上·三世铜棺之主】 without auto-breaking or auto-clearing */
+  copperCoffinLordPrereqUnlocked: boolean;
+  /** Batch 1 groundwork: 铜棺之主挑战前置模式（与 BEYOND_JIDAO_TIER 呈 OR 关系，Batch 4 接入） */
+  copperCoffinLordUnlockMode?: 'or_beyond_jidao_or_v12_true_ending';
+  /** Batch 1 groundwork: V11 既有加成在 R29.0 的固定绝对值快照兼容容器（Batch 2 接入，绝不参与复利） */
+  v11BaselineSnapshot?: Volume12V11BaselineSnapshot | null;
+  /** Batch 1 groundwork: V12 独立 Boss 分类统计（与旧 JIDAO_TIER 隔离，Batch 3 接入） */
+  v12BossCategoryKills?: Partial<Record<Volume12BossCategory, number>>;
+  sageMarks: string[];
+  exploredMapIds: string[];
+  v12ExploreStatBonuses: {
+    atk: number;
+    def: number;
+    maxHp: number;
+  };
+  v12Achievements: string[];
+  /** Batch4-C: 高原核心三层探索纵深与可追溯证据记录 */
+  coreProgression?: Volume12CoreProgressionState;
+  /** Batch4-C: 古地府 XII-H04 暗线推进阶段与回流主线实证 */
+  netherworldDarkLine?: Volume12NetherworldDarkLineState;
+  /** Batch4-D-B: 道痕印刻共鸣三槽当前装配状态（仅保存当前装配 ID，解锁状态由权威进度实时派生） */
+  resonance?: Volume12ResonanceState;
+  /** Batch4-D-D: 玄渊析矿印确定性余数计数器（严格整数 0..4，满 5 进 1 发放合法副产） */
+  v12GatherResonanceProgress?: number;
+  /** Batch4-D-D-FIX-02: 已结算采集副产凭证与离线批次防重放流水 ID 列表 */
+  v12GatherResonanceSettledIds?: string[];
+  /** Batch4-D-D-FIX-02: 采集副产完成凭证单调递增序列号 */
+  v12GatherResonanceNextSeq?: number;
+  /** Batch4-D-D-FIX-03: 已消费采集副产凭证最高序号底线（200条淘汰后仍永久防重放） */
+  v12GatherResonanceLastSettledSeq?: number;
+  /** Batch4-D-D-FIX-03: 已结算采集副产最高时间戳水位线（200条淘汰后仍阻止旧离线窗口重放） */
+  v12GatherResonanceLastSettledAt?: number;
+  /** Batch4-D-D-FIX-04: 在线 V12 采集真实时钟水位线（wall_clock 模式阻止同一时间戳重复推进） */
+  v12GatherOnlineLastTickAt?: number;
+  /** Batch4-D-E: V12 采集次数、主产物、共鸣副产物与稀有掉落只读账本（由引擎/离线结算内部写入） */
+  v12GatherLedger?: V12GatherLedgerState;
+  /** CONTENT-03 IMPL-0 groundwork state (all optional, Schema 9 preserved) */
+  c03CompletedNodes?: string[];
+  c03SideQuests?: Record<string, Volume12C03SideQuestEntry>;
+  c03HiddenEventsCompleted?: string[];
+  c03PuzzleProgress?: Record<string, Volume12C03PuzzleProgressEntry>;
+  c03RepeatCooldowns?: Record<string, number>;
+  c03PrepFlags?: string[];
+  /** Formal R1 calm breath cooldown ready-at timestamp (ms); disabled in IMPL-0 until IMPL-C */
+  calmBreathReadyAtMs?: number | null;
+  c03Relics?: Record<string, Volume12C03RelicRecord>;
+  c03CollectionAchievements?: Record<string, Volume12C03CollectionAchievementRecord>;
+  c03SettledSources?: Record<string, Volume12C03SettledSourceRecord>;
+  /** CONTENT-04 IMPL-A groundwork & core five-map state (all optional, Schema 9 preserved) */
+  c04CompletedNodes?: string[];
+  c04SideQuests?: Record<string, Volume12C04SideQuestEntry>;
+  c04HiddenEventsCompleted?: string[];
+  c04PuzzleProgress?: Record<string, Volume12C04PuzzleProgressEntry>;
+  c04RepeatCooldowns?: Record<string, number>;
+  c04PrepFlags?: string[];
+  c04ChapterChallenges?: Record<string, Volume12C04ChapterChallengeEntry>;
+  c04Relics?: Record<string, Volume12C04RelicRecord>;
+  c04CollectionAchievements?: Record<string, Volume12C04CollectionAchievementRecord>;
+  c04SettledSources?: Record<string, Volume12C04SettledSourceRecord>;
+  /** CONTENT-05 IMPL-A: frozen terminal exploration / pending attribute entitlements / world-seal proof */
+  c05?: Volume12C05State;
+  /** CONTENT-05 IMPL-E: 本源塑道永久属性成长账本（1点=10内部单位，独立于普通属性点与探索属性） */
+  c05AttributeGrowth?: Volume12C05AttributeGrowthState;
+  /** CONTENT-06 IMPL-0: 祭道终极篇·诸世长生 最小存档命名空间（Schema 9 兼容，不新增第二套本源余额或境界权威） */
+  c06?: Volume12C06State;
+  /** CONTENT-05 IMPL-A2: 祭道炼器·本源淬炼 操作幂等记录（强化等级本身存于 InventoryItem.enhanceLevel） */
+  strengthening?: Volume12StrengtheningState;
+  canonBeyondJidaoAutoBreakBlocked: true;
+  lastActionNote: string;
+  logs: { id: string; timestamp: number; message: string }[];
+}
+
+export type Volume12C03ActivationStage = 'LEGACY_ACTIVE' | 'IMPL-0' | 'IMPL-A' | 'IMPL-B' | 'IMPL-C';
+
+export type Volume12C06ConfigVersion = 'v12.c06.frozen.1.0.0';
+
+export type Volume12C06MapCode =
+  | 'EX-01'
+  | 'EX-02'
+  | 'EX-03'
+  | 'EX-04'
+  | 'EX-05'
+  | 'EX-06'
+  | 'EX-07'
+  | 'EX-08'
+  | 'EX-B01';
+
+export type Volume12C06MapId =
+  | 'map_v12_c06_ex01_ember_plains'
+  | 'map_v12_c06_ex02_ruined_realms_sea'
+  | 'map_v12_c06_ex03_primordial_abyss'
+  | 'map_v12_c06_ex04_myriad_annihilation_sky'
+  | 'map_v12_c06_ex05_wan_dao_origin_hall'
+  | 'map_v12_c06_ex06_past_burial_river'
+  | 'map_v12_c06_ex07_present_heavens_silence'
+  | 'map_v12_c06_ex08_future_originless_shore'
+  | 'map_v12_c06_exb01_copper_coffin_arena';
+
+export type Volume12C06PurificationZoneId = 'EX-01' | 'EX-02' | 'EX-03' | 'EX-04';
+
+export type Volume12C06CopperCoffinTier = 1 | 2 | 3 | 4;
+
+export type Volume12C06BeyondPillId =
+  | 'pill_beyond_atk'
+  | 'pill_beyond_def'
+  | 'pill_beyond_hp'
+  | 'pill_beyond_qi'
+  | 'pill_beyond_critdmg'
+  | 'pill_beyond_hit'
+  | 'pill_beyond_dodge';
+
+export type Volume12C06ModuleKey =
+  | 'foundationAndSave'
+  | 'mapAndStory'
+  | 'purificationIdle'
+  | 'purificationBattle'
+  | 'regionBoss'
+  | 'materialExchange'
+  | 'threeEraInvestigation'
+  | 'copperCoffinChallenge'
+  | 'terminalEquipment'
+  | 'beyondPillCap'
+  | 'achievementBackfill'
+  | 'ui';
+
+export interface Volume12C06ZoneAuthEntry {
+  zoneAccess: boolean;
+  zoneCombat: boolean;
+  purificationIdleCert: boolean;
+  bossDefeatedRecord: boolean;
+}
+
+export type Volume12C06ZoneAuthMap = Record<Volume12C06PurificationZoneId, Volume12C06ZoneAuthEntry>;
+
+export type Volume12C06RegionBossId =
+  | 'c06_boss_ember_aggregate'
+  | 'c06_boss_myriad_burial_spirit'
+  | 'c06_boss_primordial_guixu_beast'
+  | 'c06_boss_myriad_annihilation_avatar';
+
+export interface Volume12C06RegionBossVictoryRecord {
+  firstDefeatedAt: number;
+  lastDefeatedAt: number;
+  killCount: number;
+}
+
+export interface Volume12C06PurificationIdleState {
+  activeMapId: Volume12C06PurificationZoneId | null;
+  startedAt: number | null;
+  lastWatermarkAt: number | null;
+  /** 严格整数 0..59，60s 整数结算余数分子 */
+  remainderNum: number;
+  /** 严格整数 0..59，60s 整数材料产出余数分子 */
+  materialRemainderNum?: number;
+  lastSettlementBatchId: string | null;
+  sessionVersion: number;
+  /** 累计合法结算周期数与单位数（观测/UI 用） */
+  settledCyclesTotal?: number;
+  settledUnitsTotal?: number;
+  /** 近期已结算批次 ID（幂等去重） */
+  settledBatchIds?: string[];
+}
+
+export interface Volume12C06ThreeEraProofs {
+  past: boolean;
+  present: boolean;
+  future: boolean;
+  convergence: boolean;
+}
+
+export interface Volume12C06CopperCoffinState {
+  highestClearedTier: 0 | Volume12C06CopperCoffinTier;
+  tierFirstCleared: {
+    1: boolean;
+    2: boolean;
+    3: boolean;
+    4: boolean;
+  };
+  lastVictoryTier: Volume12C06CopperCoffinTier | null;
+  /** 受控映射自唯一刷新权威 state.bossRespawns['special_boss_copper_coffin_lord'] */
+  sharedRespawnUntil: number | null;
+}
+
+export type Volume12C06BeyondPillConsumedMap = Record<Volume12C06BeyondPillId, number>;
+
+export interface Volume12C06BeyondPillMigrationMeta {
+  migratedFromBeyondDaoBonuses: boolean;
+  evidenceComplete: boolean;
+  incompleteFields: Volume12C06BeyondPillId[];
+  overCapFields: Volume12C06BeyondPillId[];
+}
+
+export interface Volume12C06PuzzleProgressEntry {
+  solvedStages: number[];
+  completed: boolean;
+  completedAt: number | null;
+}
+
+export interface Volume12C06ActiveExploreRun {
+  nodeId: string;
+  mapId: Volume12C06MapId;
+  startedAt: number;
+  durationSec: number;
+  isRepeat: boolean;
+}
+
+export interface Volume12C06ThreeEraStoryEvidence {
+  past: boolean;
+  present: boolean;
+  future: boolean;
+  convergence: boolean;
+}
+
+export interface Volume12C06RefinementTxRecord {
+  txId: string;
+  recipeId: string;
+  batchCount: number;
+  inputId: string;
+  inputConsumed: number;
+  outputId: string;
+  outputProduced: number;
+  executedAt: number;
+}
+
+export interface Volume12C06CopperCoffinPrepMultipliers {
+  readonly outputSuppressMult: number;
+  readonly recoverySuppressMult: number;
+  readonly counterDamageMult: number;
+  readonly shieldMult: number;
+  readonly healMult: number;
+}
+
+export interface Volume12C06CopperCoffinPrepSnapshot {
+  readonly schemaVersion: 'v12.c06.prep_snapshot.1';
+  readonly capturedAt: number;
+  readonly eligible: boolean;
+  readonly proofs: Readonly<Volume12C06ThreeEraProofs>;
+  readonly storyEvidence: Readonly<Volume12C06ThreeEraStoryEvidence>;
+  readonly multipliers: Readonly<Volume12C06CopperCoffinPrepMultipliers>;
+  readonly combinationMask: number;
+  readonly activeLabels: readonly string[];
+  readonly evidenceRefs: {
+    readonly visitedMaps: readonly string[];
+    readonly completedNodes: readonly string[];
+    readonly completedQuests: readonly string[];
+    readonly solvedPuzzles: readonly string[];
+  };
+  readonly signature: string;
+}
+
+export type Volume12C06TerminalEquipmentId =
+  | 'eq_mod_three_era_copper_coffin'
+  | 'eq_v12_c06_past_dao_crown'
+  | 'eq_v12_c06_present_dao_robe'
+  | 'eq_v12_c06_future_dao_boots'
+  | 'eq_v12_c06_wan_dao_origin_ring'
+  | 'eq_v12_c06_three_era_origin_pendant';
+
+export interface Volume12C06PendingCopperCoffinDrop {
+  dropTxId: string;
+  tier: Volume12C06CopperCoffinTier;
+  itemId: Volume12C06TerminalEquipmentId;
+  rolledAt: number;
+}
+
+export interface Volume12C06TxReplayMeta {
+  seq: number;
+  ts: number;
+  kind: string;
+  paramsHash?: string;
+}
+
+export interface Volume12C06TxReplayGuardState {
+  nextSeq: number;
+  evictedCount: number;
+  evictedHighWaterSeq: number;
+  evictedHighWaterTs: number;
+  recentTxIds: string[];
+  recentTxMeta?: Record<string, Volume12C06TxReplayMeta>;
+}
+
+export interface Volume12C06State {
+  configVersion: Volume12C06ConfigVersion;
+  unlockedMaps: Volume12C06MapId[];
+  zoneAuth: Volume12C06ZoneAuthMap;
+  purificationIdle: Volume12C06PurificationIdleState;
+  /** Formal combat-prep snapshot proofs (IMPL-C); derived strictly from verified evidence */
+  threeEraProofs: Volume12C06ThreeEraProofs;
+  /** IMPL-A: Three-era story investigation completion evidence (distinct from IMPL-C combat prep) */
+  threeEraStoryEvidence?: Volume12C06ThreeEraStoryEvidence;
+  copperCoffin: Volume12C06CopperCoffinState;
+  beyondPillConsumed: Volume12C06BeyondPillConsumedMap;
+  beyondPillMigrationMeta: Volume12C06BeyondPillMigrationMeta;
+  /** Controlled projection synchronized with unified C05 primordial attribute ledger */
+  claimedC06OnceRewardIds: string[];
+  paidV12BaseAchievementIds: string[];
+  /** IMPL-A raw persisted story/exploration/quest/puzzle evidence */
+  visitedMaps?: Volume12C06MapId[];
+  discoveredHiddenNodes?: string[];
+  completedExploreNodes?: string[];
+  repeatNodeLastCompletedAt?: Record<string, number>;
+  repeatNodeCompletionCounts?: Record<string, number>;
+  acceptedQuests?: string[];
+  completedQuests?: string[];
+  puzzleProgress?: Record<string, Volume12C06PuzzleProgressEntry>;
+  activeExploreRun?: Volume12C06ActiveExploreRun | null;
+  /** IMPL-B: 四尊净化区域首领真实胜利记录 */
+  regionBossVictories?: Partial<Record<Volume12C06RegionBossId, Volume12C06RegionBossVictoryRecord>>;
+  /** IMPL-C: 万道归源原子兑换事务幂等记录（上限 200 条） */
+  refinementTxHistory?: Volume12C06RefinementTxRecord[];
+  /** IMPL-E: 铜棺随机终极装备满包待领取队列（不重抽、不丢失） */
+  pendingCopperCoffinDrops?: Volume12C06PendingCopperCoffinDrop[];
+  /** IMPL-E: 统一有界事务防重放高水位守卫（覆盖材料兑换/装备兑换/装备强化/丹药兑换，关闭 C06-IC-A01） */
+  txReplayGuard?: Volume12C06TxReplayGuardState;
+  /** IMPL-E: 已实证解锁的 12 项 C06 新增成就 ID 投影 */
+  unlockedC06AchievementIds?: string[];
+  /** FINAL-FIX (C06-FINAL-A02): 零属性纪念信物永久已领取权威（每槽位独立、不可重置、跨地图/关Mod/归一化/事务淘汰均保留） */
+  memorialTokenClaimed?: boolean;
+  /** FINAL-FIX (C06-FINAL-A02): 纪念信物首次合法领取时间戳（可选元信息） */
+  memorialTokenClaimedAt?: number | null;
+}
+
+export interface Volume12C06PermissionResult {
+  module: Volume12C06ModuleKey;
+  hasC06StoryEligibility: boolean;
+  moduleWired: boolean;
+  operationAllowed: boolean;
+  settlementAllowed: boolean;
+  isReadOnly: boolean;
+  denialCode:
+    | 'NONE'
+    | 'READ_ONLY_BAD_ENDING'
+    | 'MOD_DISABLED'
+    | 'NO_V12_TRUE_ENDING'
+    | 'MODULE_NOT_WIRED';
+  reason: string;
+}
+
+export interface Volume12C03SideQuestEntry {
+  status: 'active' | 'completed' | 'claimed';
+  acceptedAt?: number;
+  completedAt?: number;
+  claimedAt?: number;
+  pendingRelicId?: string | null;
+}
+
+export interface Volume12C03PuzzleProgressEntry {
+  completedStages: number[];
+  cleared: boolean;
+  clearedAt?: number;
+}
+
+export interface Volume12C03RelicRecord {
+  relicId: string;
+  name: string;
+  series: 'outer_epoch_relics' | 'buffer_dao_relics';
+  sourceQuestId: string;
+  acquiredAt: number;
+}
+
+export interface Volume12C03CollectionAchievementRecord {
+  unlockedAt: number;
+  rewarded: boolean;
+}
+
+export interface Volume12C03SettledSourceRecord {
+  settlementSourceId: string;
+  settledAt: number;
+  copper: number;
+  category: string;
+  normalSettled?: boolean;
+  l2Settled?: boolean;
+  pendingL2Qty?: number;
+  relicSettled?: boolean;
+  pendingRelicId?: string | null;
+}
+
+export type Volume12C04ActivationStage = 'LEGACY_ACTIVE' | 'IMPL-A' | 'IMPL-B' | 'IMPL-C';
+
+export interface Volume12C04SideQuestEntry {
+  status: 'active' | 'completed' | 'claimed';
+  acceptedAt?: number;
+  completedAt?: number;
+  claimedAt?: number;
+  pendingRelicId?: string | null;
+}
+
+export interface Volume12C04PuzzleProgressEntry {
+  completedStages: number[];
+  cleared: boolean;
+  clearedAt?: number;
+}
+
+export interface Volume12C04ChapterChallengeEntry {
+  challengeId: string;
+  defeatedMonsters: Record<string, number>;
+  cleared: boolean;
+  clearedAt?: number;
+}
+
+export interface Volume12C04RelicRecord {
+  relicId: string;
+  name: string;
+  mapId: string;
+  sourceQuestId: string;
+  acquiredAt: number;
+}
+
+export interface Volume12C04CollectionAchievementRecord {
+  unlockedAt: number;
+  rewarded: boolean;
+}
+
+export interface Volume12C04SettledSourceRecord {
+  settlementSourceId: string;
+  settledAt: number;
+  copper: number;
+  category: string;
+  normalSettled?: boolean;
+  l2Settled?: boolean;
+  pendingL2Qty?: number;
+  relicSettled?: boolean;
+  pendingRelicId?: string | null;
+}
+
+export type Volume12C05ActivationStage =
+  | 'IMPL-A'
+  | 'IMPL-A2'
+  | 'IMPL-B'
+  | 'IMPL-C'
+  | 'IMPL-D'
+  | 'IMPL-E';
+
+export interface Volume12C05EntitlementRecord {
+  entitlementId: string;
+  sourceId: string;
+  category: string;
+  frequency: 'once' | 'repeat';
+  eventId: string;
+  amountUnits: number;
+  createdAt: number;
+  configVersion: 'c05-frozen-v1';
+  activationStage: Volume12C05ActivationStage;
+  settlementStatus: 'pending_impl_e' | 'claimed';
+  claimedAt?: number;
+}
+
+export type Volume12C05AttributeDirection = 'attack' | 'defense' | 'health';
+
+export interface Volume12C05AllocationAuditEntry {
+  operationId: string;
+  direction: Volume12C05AttributeDirection;
+  points: number;
+  unitsSpent: number;
+  allocatedAt: number;
+}
+
+export interface Volume12C05AttributeGrowthState {
+  totalEarnedUnits: number;
+  unallocatedUnits: number;
+  allocated: {
+    attack: number;
+    defense: number;
+    health: number;
+  };
+  claimedEntitlementIds: string[];
+  processedAllocationOpIds: string[];
+  allocations: Volume12C05AllocationAuditEntry[];
+}
+
+export interface Volume12C05SideQuestEntry {
+  status: 'active' | 'completed' | 'claimed';
+  acceptedAt?: number;
+  completedAt?: number;
+  claimedAt?: number;
+  pendingRelicId?: string | null;
+}
+
+export interface Volume12C05PuzzleProgressEntry {
+  completedStages: number[];
+  cleared: boolean;
+  clearedAt?: number;
+}
+
+export interface Volume12C05RelicRecord {
+  relicId: string;
+  name: string;
+  mapId: string;
+  sourceQuestId: string;
+  acquiredAt: number;
+}
+
+export interface Volume12C05PendingItems {
+  sourceId: string;
+  items: { itemId: string; count: number }[];
+  createdAt: number;
+}
+
+export interface Volume12C05WorldSealProof {
+  sealProofId: string;
+  sealedAt: number;
+  evidenceDigest: string;
+}
+
+export interface Volume12C05State {
+  activationStage: Volume12C05ActivationStage;
+  completedNodes: string[];
+  hiddenEvents: string[];
+  sideQuests: Record<string, Volume12C05SideQuestEntry>;
+  puzzleProgress: Record<string, Volume12C05PuzzleProgressEntry>;
+  repeatCooldowns: Record<string, number>;
+  prepFlags: string[];
+  relics: Record<string, Volume12C05RelicRecord>;
+  mainQuestsSettled: Record<string, { settledAt: number; sourceId: string }>;
+  settledSourceIds: string[];
+  entitlements: Record<string, Volume12C05EntitlementRecord>;
+  pendingItems: Record<string, Volume12C05PendingItems>;
+  worldSeal?: Volume12C05WorldSealProof | null;
+}
+
+/** CONTENT-05 IMPL-A2: 祭道炼器·本源淬炼 持久化操作凭证（幂等防重放，仅记录状态，不保存数值成本） */
+export interface Volume12StrengtheningState {
+  processedOpIds: string[];
+  totalOperations: number;
+  lastOpAt: number | null;
+}
+
+export interface V12GatherLedgerState {
+  totalV12Gathers: number;
+  mainOutputs: Record<string, number>;
+  byproducts: Record<string, number>;
+  rareDrops: Record<string, number>;
+}
+
+export type V12GatherCompletionSource = 'online' | 'offline';
+
+export interface V12GatherCompletionCredential {
+  readonly credentialId: string;
+  readonly saveId: string;
+  readonly saveVersion: number;
+  readonly modId: 'perfect_zhetian';
+  readonly modEnabled: true;
+  readonly actionId: string;
+  readonly actionModId: 'perfect_zhetian';
+  readonly mapId: string;
+  readonly outputItemId: string;
+  readonly source: V12GatherCompletionSource;
+  readonly offlineBatchId: string | null;
+  readonly verifiedCompletions: number;
+  readonly issuedAt: number;
+  readonly consumed: boolean;
+}
+
+export type V12ResonanceSlotId = 'slot_explore' | 'slot_corruption' | 'slot_combat';
+
+export type V12ResonanceInscriptionId =
+  | 'insc_exp_veil_step'
+  | 'insc_exp_abyss_miner'
+  | 'insc_exp_nether_compass'
+  | 'insc_cor_amber_seal'
+  | 'insc_cor_elixir_echo'
+  | 'insc_cor_adversity_ward'
+  | 'insc_cmb_ancestor_counter'
+  | 'insc_cmb_window_anchor'
+  | 'insc_cmb_jidao_pierce';
+
+export interface V12ResonanceSlotSpec {
+  id: V12ResonanceSlotId;
+  name: string;
+  minDaoTrace: number;
+  minAuthority: Volume12AuthorityLevel;
+  requiresLayer1Completed?: boolean;
+  requiresLayer2Completed?: boolean;
+  requiresCoreReturnVerified?: boolean;
+  unlockSummary: string;
+  roleSummary: string;
+}
+
+export interface V12ResonanceInscriptionSpec {
+  id: V12ResonanceInscriptionId;
+  name: string;
+  slot: V12ResonanceSlotId;
+  minDaoTrace: number;
+  minAuthority: Volume12AuthorityLevel;
+  requiredNodeId?: string;
+  requiredPlotFlag?: string;
+  requiresLayer1Completed?: boolean;
+  requiresClearOriginElixirCrafted?: boolean;
+  requiresCoreReturnVerified?: boolean;
+  unlockSummary: string;
+  mechanismSummary: string;
+  scopeMaps?: readonly string[];
+  mechanismParams: Readonly<Record<string, number | boolean | string | readonly [number, number]>>;
+}
+
+export interface Volume12ResonanceState {
+  equipped: Partial<Record<V12ResonanceSlotId, V12ResonanceInscriptionId | null>>;
+}
+
+export type Volume12CoreLayerId =
+  | 'layer1_periphery'
+  | 'layer2_deep'
+  | 'layer3_severed_vein';
+
+export type Volume12NetherworldStage =
+  | 'unstarted'
+  | 'h01_gate_breached'
+  | 'h02_roster_audited'
+  | 'h03_pipeline_traced'
+  | 'h04_archive_decoded'
+  | 'returned_to_core';
+
+export interface Volume12CoreEvidenceRecord {
+  id: string;
+  layer: Volume12CoreLayerId | 'netherworld_h04';
+  sourceType: 'node' | 'quest' | 'puzzle' | 'boss';
+  sourceId: string;
+  linkedTrack: Volume12ResearchTrackKey;
+  researchPctDelta: 0;
+  recordedAt: number;
+  settledVia: 'online' | 'offline';
+}
+
+export interface Volume12CoreProgressionState {
+  layer1Completed: boolean;
+  layer2Completed: boolean;
+  layer3Completed: boolean;
+  envSuppressionActive: boolean;
+  evidenceIds: string[];
+  evidenceRecords: Volume12CoreEvidenceRecord[];
+}
+
+export interface Volume12NetherworldDarkLineState {
+  entered: boolean;
+  stage: Volume12NetherworldStage;
+  completedStages: Volume12NetherworldStage[];
+  archiveDecoded: boolean;
+  sovereignDefeated: boolean;
+  coreReturnVerified: boolean;
+  evidenceSummary: string;
+}
+
+/** 3A2-R2: 主动耗材研究交易完成凭证（独立存储于 GameState / ModPackSaveBucket 顶层，不存于 Volume12State） */
+export interface Volume12ResearchActionTransaction {
+  txId: string;
+  actionId: string;
+  runIndex: number;
+  track: Volume12ResearchTrackKey;
+  beforePct: number;
+  afterPct: number;
+  pctDelta: number;
+  deductedItems: { itemId: string; count: number; beforeQty: number; afterQty: number }[];
+  timestamp: number;
+  authorityLevelAtExecution: Volume12AuthorityLevel;
+  executionSource: 'advanceV12ResearchTrack';
+}
+
+/** 3A3-2: 十大始祖单次战斗胜利凭证明细（独立存储于 GameState / ModPackSaveBucket 顶层，不存于 Volume12State） */
+export interface Volume12AncestorVictoryEvent {
+  eventId: string;
+  ancestorId: string;
+  source: 'online_combat' | 'offline_combat' | 'legacy_migration';
+  timestamp: number;
+  /** IMPL-C: 该次胜利对应的压制周期序号（首次=1，之后每次合法复生后+1） */
+  cycle?: number;
+  /** IMPL-C: 非首发重复击败时是否已确认上一周期合法复生 */
+  revivalCycleConfirmed?: boolean;
+}
+
 export interface ModPackSaveBucket {
   modId: ModPackId;
   modVersion: string;
@@ -3714,6 +5076,9 @@ export interface ModPackSaveBucket {
   seaOfRealms?: SeaOfRealmsState;
   ultimateAncientLand?: UltimateAncientLandState;
   aboveHeavens?: AboveHeavensState;
+  volume12?: Volume12State;
+  v12ResearchTransactions?: Volume12ResearchActionTransaction[];
+  v12AncestorVictoryEvents?: Volume12AncestorVictoryEvent[];
   modQuests: Record<string, QuestStateEntry>;
   pityCounters: Record<string, number>;
   modTalents?: Record<string, TalentProgress>;
@@ -3801,6 +5166,9 @@ export interface GameState {
   seaOfRealms?: SeaOfRealmsState;
   ultimateAncientLand?: UltimateAncientLandState;
   aboveHeavens?: AboveHeavensState;
+  volume12?: Volume12State;
+  v12ResearchTransactions?: Volume12ResearchActionTransaction[];
+  v12AncestorVictoryEvents?: Volume12AncestorVictoryEvent[];
   combatBuild: CombatBuildState;
   talents: TalentsState;
   /** 仙途道树 BD 构筑系统 (原版/Mod 通用常驻核心系统；旧存档缺省时自动补齐) */

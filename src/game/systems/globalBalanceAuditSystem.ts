@@ -59,6 +59,9 @@ const TECHNIQUE_REAL_MIN_REALM: Record<string, number> = {
   tech_six_reincarnation: 26,
   tech_wushi_scripture: 27,
   tech_swallow_heaven: 27,
+  tech_immortal_sutra: 29,
+  tech_eternal_immortality: 29,
+  tech_tahua_free_method: 29,
 };
 
 function getTechniqueEffectiveMinRealm(techId: string): number {
@@ -72,6 +75,7 @@ function getTechniqueEffectiveMinRealm(techId: string): number {
   if (techId.startsWith('tech_v8_')) return 23;
   if (techId.startsWith('tech_v9_')) return 24;
   if (techId.startsWith('tech_v10_')) return 25;
+  if (techId.startsWith('tech_v12_')) return 29;
   return 13;
 }
 
@@ -296,7 +300,7 @@ export function buildBenchmarkPlayerStateForRealm(
   const r = Math.max(0, Math.min(REALMS.length - 1, Math.floor(realmIndex)));
   const enforceRealGates = (options.mode ?? 'reachable') === 'reachable';
   const excludeCurrentBosses = Boolean(options.excludeCurrentRealmBosses);
-  const state = createInitialGameState(`audit_R${String(r).padStart(2, '0')}`, 1_700_000_000_000);
+  const state = createInitialGameState(`audit_R${String(r).padStart(2, '0')}`, { now: 1_700_000_000_000 });
   if (options.modEnabled) {
     toggleModPack(state, 'perfect_zhetian', true);
   }
@@ -486,7 +490,7 @@ export interface MonsterCalibrationAuditRow {
  * Read-only audit of all monsters resolved through `getDisplayMonster` under Vanilla or Mod-ON mode.
  */
 export function auditAllMonstersInMode(modEnabled: boolean): MonsterCalibrationAuditRow[] {
-  const probeState = createInitialGameState('monster_audit', 1_700_000_000_000);
+  const probeState = createInitialGameState('monster_audit', { now: 1_700_000_000_000 });
   if (modEnabled) {
     toggleModPack(probeState, 'perfect_zhetian', true);
   }

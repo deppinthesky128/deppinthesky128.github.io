@@ -7,6 +7,12 @@ import {
 } from '../data/titlesData';
 import { GameState } from '../types';
 import { ensureCombatBuildState } from './combatBuildSystem';
+import {
+  isV12C03StageActivatedInBuild,
+  syncV12C03CollectionTitles,
+} from './volume12Content03System';
+import { syncV12C04CollectionTitles } from './volume12Content04System';
+import { checkGlobalStateMutationAllowed } from './volume12System';
 
 export interface TitleBonusSummary {
   ownedTitles: string[];
@@ -45,6 +51,11 @@ function addInto(target: Required<TitleStatBonus>, src: TitleStatBonus): void {
  * without duplicates (idempotent, safe for legacy saves).
  */
 export function syncUnlockedTitles(state: GameState): string[] {
+  if (!checkGlobalStateMutationAllowed(state, '同步已解锁称号').allowed) {
+    return [...(state.combatBuild?.unlockedTitles ?? [])];
+  }
+  syncV12C03CollectionTitles(state);
+  syncV12C04CollectionTitles(state);
   const cb = ensureCombatBuildState(state);
   const seen = new Set<string>();
   const deduped: string[] = [];
@@ -70,6 +81,10 @@ export function equipTitle(
   state: GameState,
   titleName: string | null
 ): { ok: boolean; message: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '佩戴/卸下称号');
+  if (!writeGate.allowed) {
+    return { ok: false, message: writeGate.reason ?? '当前存档处于全局只读终局态。' };
+  }
   const owned = syncUnlockedTitles(state);
   const cb = ensureCombatBuildState(state);
 
@@ -152,6 +167,12 @@ export function getTitleLibraryEntries(state: GameState): Array<{
         equipped: summary.activeTitle === name,
       };
     })
+    .filter(
+      (entry) =>
+        entry.owned ||
+        !entry.def.pendingActivationStage ||
+        isV12C03StageActivatedInBuild(entry.def.pendingActivationStage)
+    )
     .sort((a, b) => {
       if (a.equipped !== b.equipped) return a.equipped ? -1 : 1;
       if (a.owned !== b.owned) return a.owned ? -1 : 1;

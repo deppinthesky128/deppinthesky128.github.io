@@ -16,6 +16,7 @@ import {
   VOLUME11_NODES,
   VOLUME11_QUESTS,
 } from './data/aboveHeavensWorldData';
+import { VOLUME12_NODES, VOLUME12_QUESTS } from './data/volume12WorldData';
 import { EXPLORATION_NODE_MAP, EXPLORATION_NODES } from './data/explorationData';
 import { MAPS } from './data/maps';
 import { REALMS } from './data/realms';
@@ -149,7 +150,7 @@ const P2F2_HIDDEN_NODE_IDS = [
 ] as const;
 
 function createF2BaseState(name = '三四篇支线行者'): GameState {
-  const state = createInitialGameState(name, 1_771_000_000_000);
+  const state = createInitialGameState(name, { now: 1_771_000_000_000 });
   state.stage = 'immortal';
   state.realmIndex = 29;
   state.cultivationXp = 1e20;
@@ -193,8 +194,10 @@ function markCh3Ch4MainClaimed(state: GameState): void {
 
 describe('Stage XI-17-P2-F2: Ch3/Ch4 13 Side Quests, 31 Hidden Events, DV31-DV34 & Exploration Gates', () => {
   it('1. Registers exact 13 side quests (XI-S14..S26), enforces claimed-only prereqs, explicit online talk, zero offline auto-talk & clue/node safety', () => {
-    assert.equal(QUESTS.length, 128);
-    assert.equal(EXPLORATION_NODES.length, 607);
+    assert.equal(QUESTS.filter((q) => !q.id.startsWith('q_v12_')).length, 128);
+    assert.equal(QUESTS.length, 128 + VOLUME12_QUESTS.length);
+    assert.equal(EXPLORATION_NODES.filter((n) => !n.id.startsWith('node_v12_')).length, 607);
+    assert.equal(EXPLORATION_NODES.length, 607 + VOLUME12_NODES.length);
     assert.equal(VOLUME11_QUESTS.filter((q) => q.type === 'side').length, 32);
     assert.equal(P2F2_SIDE_QUEST_IDS.length, 13);
 
@@ -227,7 +230,7 @@ describe('Stage XI-17-P2-F2: Ch3/Ch4 13 Side Quests, 31 Hidden Events, DV31-DV34
     // Offline settlement MUST NOT auto-complete explicit NPC talk objective
     state.quests['q_v11_s14_broken_frontline_chronicle'].progress[2] = 0;
     state.quests['q_v11_s14_broken_frontline_chronicle'].status = 'active';
-    calculateAndApplyOfflineProgress(state, 3600, () => 0.5);
+    calculateAndApplyOfflineProgress(state, 3600, { now: Date.now(), rng: () => 0.5 });
     assert.equal(state.quests['q_v11_s14_broken_frontline_chronicle'].progress[2], 0);
     assert.equal(state.quests['q_v11_s14_broken_frontline_chronicle'].status, 'active');
     assert.equal(state.lore.discoveredClues.includes('clue_xi_s14_prewar_frontline'), true);
@@ -299,7 +302,7 @@ describe('Stage XI-17-P2-F2: Ch3/Ch4 13 Side Quests, 31 Hidden Events, DV31-DV34
     assert.equal(investigateExplorationNode(state, 'node_xi_h21_yefan_obs_origin').ok, true);
     assert.equal(state.aboveHeavens?.xiNormalExplorationRounds?.['xi_m14_beyond_shore_wilds'] ?? 0, 0);
     // 2b. Offline simulation -> stays 0
-    calculateAndApplyOfflineProgress(state, 3600, () => 0.5);
+    calculateAndApplyOfflineProgress(state, 3600, { now: Date.now(), rng: () => 0.5 });
     assert.equal(state.aboveHeavens?.xiNormalExplorationRounds?.['xi_m14_beyond_shore_wilds'] ?? 0, 0);
     // 2c. Starting M14 patrol without kills / repeated clicking -> stays 0
     assert.equal(startRepeatablePatrol(state, 'node_xi_m14_repeat_beyond_patrol', 1000).ok, true);
@@ -479,7 +482,7 @@ describe('Stage XI-17-P2-F2: Ch3/Ch4 13 Side Quests, 31 Hidden Events, DV31-DV34
 
     // 6-slot isolation: save to slot_1, load slot_2 fresh
     assert.equal(trySaveGameToSlot('slot_1', state, { now: 1_771_100_000_000 }).ok, true);
-    const slot2Fresh = createInitialGameState('第二槽路人', 1_771_100_000_000);
+    const slot2Fresh = createInitialGameState('第二槽路人', { now: 1_771_100_000_000 });
     assert.equal(trySaveGameToSlot('slot_2', slot2Fresh, { now: 1_771_100_000_000 }).ok, true);
     const loaded1 = loadSaveSlot('slot_1', 1_771_100_010_000);
     const loaded2 = loadSaveSlot('slot_2', 1_771_100_010_000);
@@ -503,8 +506,8 @@ describe('Stage XI-17-P2-F2: Ch3/Ch4 13 Side Quests, 31 Hidden Events, DV31-DV34
     assert.equal(restoredState.aboveHeavens?.xiEraRelics?.relic_xi_dv34_pollen_era_chronicle?.code, 'XI-DV34');
 
     // WDCS1 round-trip
-    const token = exportEncryptedSave(restoredState);
-    const parsedWdcs = importEncryptedSave(token);
+    const token = exportEncryptedSave(restoredState, Date.now());
+    const parsedWdcs = importEncryptedSave(token, Date.now());
     assert.equal(parsedWdcs.ok, true);
     if (parsedWdcs.ok) {
       assert.equal(parsedWdcs.state.aboveHeavens?.xiNormalExplorationRounds?.['xi_m14_beyond_shore_wilds'], 3);
@@ -522,7 +525,7 @@ describe('Stage XI-17-P2-F2: Ch3/Ch4 13 Side Quests, 31 Hidden Events, DV31-DV34
       'node_xi_m14_three_emperors_fragments'
     );
     delete legacy.aboveHeavens!.xiNormalExplorationRounds;
-    const rawCopy = parseSaveJson(JSON.stringify(legacy))!;
+    const rawCopy = parseSaveJson(JSON.stringify(legacy), Date.now())!;
     migrateGameStateModSchema(rawCopy);
     // Conservative policy: 0 fabricated rounds when only single nodes completed
     assert.equal(rawCopy.aboveHeavens?.xiNormalExplorationRounds?.['xi_m14_beyond_shore_wilds'] ?? 0, 0);

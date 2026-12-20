@@ -239,15 +239,23 @@ test('Phase 2 Numerical Guard: Monotonic R28/R29 weapon ladders, zero slot ATK i
     }
   }
 
-  // 4. Hard R29 caps across entire ITEMS registry
+  // 4. Hard R29 caps across entire ITEMS registry (preserving pre-V12 <=1e22/1e23 and V12 approved T1-T3 <=5e23/1e25)
   assert.equal(REALMS.length, 30);
   for (const item of Object.values(ITEMS)) {
     if (item.category === 'equipment' && (item.reqRealmIndex ?? 0) === 29) {
-      assert.ok((item.baseStats?.atk ?? 0) <= 1e22, `R29 overflow atk on ${item.id}: ${item.baseStats?.atk}`);
-      assert.ok(
-        (item.baseStats?.maxHp ?? 0) <= 1e23,
-        `R29 overflow maxHp on ${item.id}: ${item.baseStats?.maxHp}`
-      );
+      if (item.id.startsWith('eq_v12_')) {
+        assert.ok((item.baseStats?.atk ?? 0) <= 5e23, `V12 R29 overflow atk on ${item.id}: ${item.baseStats?.atk}`);
+        assert.ok(
+          (item.baseStats?.maxHp ?? 0) <= 1e25,
+          `V12 R29 overflow maxHp on ${item.id}: ${item.baseStats?.maxHp}`
+        );
+      } else {
+        assert.ok((item.baseStats?.atk ?? 0) <= 1e22, `R29 overflow atk on ${item.id}: ${item.baseStats?.atk}`);
+        assert.ok(
+          (item.baseStats?.maxHp ?? 0) <= 1e23,
+          `R29 overflow maxHp on ${item.id}: ${item.baseStats?.maxHp}`
+        );
+      }
     }
   }
 });
@@ -300,7 +308,7 @@ test('Phase 2 Protection & Compatibility: eq_v11_* preserved, moveSpeed UI flat 
   assert.equal(quasidiBootsSummary.includes('7800'), false);
 
   const renderEquippedBootsHtml = (itemId: 'eq_beyond_origin_greaves' | 'eq_quasidi_void_greaves') => {
-    const uiState = createInitialGameState('移速界面校验', 1_780_000_000_000);
+    const uiState = createInitialGameState('移速界面校验', { now: 1_780_000_000_000 });
     uiState.equipment.shoes = {
       uid: `ui_${itemId}`,
       itemId,
@@ -333,7 +341,7 @@ test('Phase 2 Protection & Compatibility: eq_v11_* preserved, moveSpeed UI flat 
   assert.equal(qbootsHtml.includes('移速 +7800%'), false);
 
   // 3. New R28 cannot newly equip eq_mod_daluo_sword_embryo, while legacy R28 equipped save loads smoothly
-  const r28New = createInitialGameState('大罗门槛校验', 1_780_000_001_000);
+  const r28New = createInitialGameState('大罗门槛校验', { now: 1_780_000_001_000 });
   toggleModPack(r28New, 'perfect_zhetian', true, { bypassRealmLock: true });
   r28New.stage = 'immortal';
   r28New.realmIndex = 28;
@@ -347,7 +355,7 @@ test('Phase 2 Protection & Compatibility: eq_v11_* preserved, moveSpeed UI flat 
   });
   assert.equal(equipInventoryItem(r28New, 'new_daluo').ok, false);
 
-  const legacyR28 = createInitialGameState('旧档大罗兼容', 1_780_000_002_000);
+  const legacyR28 = createInitialGameState('旧档大罗兼容', { now: 1_780_000_002_000 });
   toggleModPack(legacyR28, 'perfect_zhetian', true, { bypassRealmLock: true });
   legacyR28.stage = 'immortal';
   legacyR28.realmIndex = 28;
@@ -359,10 +367,10 @@ test('Phase 2 Protection & Compatibility: eq_v11_* preserved, moveSpeed UI flat 
     locked: false,
     enhanceLevel: 0,
   };
-  const parsedJson = parseSaveJson(serializeGameStateToJson(legacyR28));
+  const parsedJson = parseSaveJson(serializeGameStateToJson(legacyR28), Date.now());
   assert.ok(parsedJson);
   assert.equal(parsedJson.equipment.weapon?.itemId, 'eq_mod_daluo_sword_embryo');
-  const importedWdcs1 = importEncryptedSave(exportEncryptedSave(legacyR28));
+  const importedWdcs1 = importEncryptedSave(exportEncryptedSave(legacyR28, Date.now()), Date.now());
   assert.equal(importedWdcs1.ok, true);
   assert.ok(importedWdcs1.ok && importedWdcs1.state);
   assert.equal(importedWdcs1.state.equipment.weapon?.itemId, 'eq_mod_daluo_sword_embryo');

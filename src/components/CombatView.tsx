@@ -32,6 +32,16 @@ import {
   getV11CorruptionTierInfo,
   isV11Map,
 } from '../game/systems/v11CorruptionSystem';
+import {
+  evaluateV12CombatMechFactor,
+  evaluateV12CorruptionEnvMultiplier,
+  getV12CorruptionResistance,
+  isV12Map,
+  V12_CORRUPTION_RESIST_CAP,
+} from '../game/systems/volume12System';
+import { getV12C03CombatHudSnapshot } from '../game/systems/volume12C03CombatMech';
+import { getV12C04CombatHudSnapshot } from '../game/systems/volume12C04CombatMech';
+import { getV12C05CombatHudSnapshot } from '../game/systems/volume12C05CombatMech';
 import { getDropPityKey, getDropPityThreshold } from '../game/systems/pityAndSupplySystem';
 import {
   AutoCombatStrategy,
@@ -68,6 +78,7 @@ interface CombatViewProps {
   onSaveCombatPreset: (name: string) => void;
   onApplyCombatPreset: (presetId: string) => void;
   onDeleteCombatPreset: (presetId: string) => void;
+  onOpenVolume12?: () => void;
 }
 
 export const CombatView: React.FC<CombatViewProps> = ({
@@ -83,6 +94,7 @@ export const CombatView: React.FC<CombatViewProps> = ({
   onSaveCombatPreset,
   onApplyCombatPreset,
   onDeleteCombatPreset,
+  onOpenVolume12,
 }) => {
   const adventureMaps = getVisibleMaps(state)
     .filter((m) => state.unlockedMaps.includes(m.id) && getVisibleMonsters(state, m.id).length > 0)
@@ -282,6 +294,45 @@ export const CombatView: React.FC<CombatViewProps> = ({
                         </span>
                       )}
                     </div>
+                    {state.combat.bossPhaseState.monsterId === 'v12_boss_soul_river_emperor' && (
+                      <div className="text-xs text-[#E2C896]">
+                        万魂归流 · {state.combat.bossPhaseState.currentPhaseIndex === 3
+                          ? '逆流反噬，侵袭已解除'
+                          : state.combat.bossPhaseState.currentPhaseIndex === 2 && state.combat.bossPhaseState.shieldHp <= 0
+                            ? '护盾已破，侵袭已解除'
+                            : (state.combat.bossPhaseState.mechElapsedSec ?? 0) % 10 < 5
+                              ? '魂河侵袭，输出受压制' : '侵袭间歇，趁隙出手'}
+                      </div>
+                    )}
+                    {state.combat.bossPhaseState.monsterId === 'v12_boss_tomb_coffin_emperor' && (
+                      <div className="text-xs text-[#E2C896] space-y-0.5" data-testid="combat-v12-tomb-mechanic">
+                        <div>
+                          帝尸回生 · {state.combat.bossPhaseState.currentPhaseIndex === 1
+                            ? '葬灭帝躯减伤中，每 10 秒回复生命（首次回血需满 10 秒）'
+                            : state.combat.bossPhaseState.currentPhaseIndex === 2
+                              ? '黑棺回生：单次复苏已触发，无敌 0 秒，复苏期可正常受伤'
+                              : '回生断绝：击至生命真实归零方可结算击败奖励'}
+                        </div>
+                        <div>
+                          复苏次数 {state.combat.bossPhaseState.channelTotals?.revivals ?? 0} / 1
+                          {state.combat.bossPhaseState.channelTotals && state.combat.bossPhaseState.channelTotals.periodicHeal > 0
+                            ? ` · 累计周期回血 ${formatCompactCn(state.combat.bossPhaseState.channelTotals.periodicHeal)}`
+                            : ''}
+                        </div>
+                      </div>
+                    )}
+                    {state.combat.bossPhaseState.monsterId === 'v12_boss_four_poles_emperor' && (
+                      <div className="text-xs text-[#E2C896] space-y-0.5" data-testid="combat-v12-four-poles-mechanic">
+                        <div>
+                          四极镇压 · {state.combat.bossPhaseState.currentPhaseIndex === 1
+                            ? ((state.combat.bossPhaseState.mechElapsedSec ?? 0) % 12 < 6 ? '法则压制生效，输出受压制' : '压制间歇，趁隙出手')
+                            : state.combat.bossPhaseState.currentPhaseIndex === 2
+                              ? (state.combat.bossPhaseState.shieldHp > 0 ? '天柱护界：护盾与减伤生效' : '护盾已破，护界减伤仍生效')
+                              : '法则崩解：护界减伤解除，镇压降幅减半'}
+                        </div>
+                        <div>阶段 {state.combat.bossPhaseState.currentPhaseIndex} / 3</div>
+                      </div>
+                    )}
                     {state.combat.bossPhaseState.shieldMaxHp > 0 &&
                       state.combat.bossPhaseState.shieldHp > 0 && (
                         <div>
@@ -318,6 +369,120 @@ export const CombatView: React.FC<CombatViewProps> = ({
                     )}
                   </div>
                 )}
+
+                {(() => {
+                  const c03Hud = getV12C03CombatHudSnapshot(state, activeMob);
+                  if (!c03Hud) return null;
+                  return (
+                    <div
+                      data-testid="combat-v12-c03-hud"
+                      className="p-2.5 bg-[#141822] border border-[#C9A96E]/30 rounded-xs space-y-1.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="font-semibold text-[#E2C896]">{c03Hud.title}</span>
+                        {c03Hud.formalMechanismTag && (
+                          <span className="text-[11px] text-[#A8A090]">
+                            {c03Hud.formalMechanismTag}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                        {c03Hud.items.map((item) => (
+                          <span
+                            key={item.label}
+                            className={
+                              item.tone === 'cinnabar'
+                                ? 'text-[#E07A68] font-medium'
+                                : item.tone === 'jade'
+                                  ? 'text-[#6CC48F] font-medium'
+                                  : item.tone === 'blue'
+                                    ? 'text-[#9AC6E8] font-medium'
+                                    : 'text-[#E2C896]'
+                            }
+                          >
+                            {item.label}：{item.value}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {(() => {
+                  const c04Hud = getV12C04CombatHudSnapshot(state, activeMob);
+                  if (!c04Hud) return null;
+                  return (
+                    <div
+                      data-testid="combat-v12-c04-hud"
+                      className="p-2.5 bg-[#141822] border border-[#C9A96E]/30 rounded-xs space-y-1.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="font-semibold text-[#E2C896]">{c04Hud.title}</span>
+                        {c04Hud.formalMechanismTag && (
+                          <span className="text-[11px] text-[#A8A090]">
+                            {c04Hud.formalMechanismTag}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                        {c04Hud.items.map((item) => (
+                          <span
+                            key={item.label}
+                            className={
+                              item.tone === 'cinnabar'
+                                ? 'text-[#E07A68] font-medium'
+                                : item.tone === 'jade'
+                                  ? 'text-[#6CC48F] font-medium'
+                                  : item.tone === 'blue'
+                                    ? 'text-[#9AC6E8] font-medium'
+                                    : 'text-[#E2C896]'
+                            }
+                          >
+                            {item.label}：{item.value}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {(() => {
+                  const c05Hud = getV12C05CombatHudSnapshot(state, activeMob);
+                  if (!c05Hud) return null;
+                  return (
+                    <div
+                      data-testid="combat-v12-c05-hud"
+                      className="p-2.5 bg-[#141822] border border-[#C9A96E]/30 rounded-xs space-y-1.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="font-semibold text-[#E2C896]">{c05Hud.title}</span>
+                        {c05Hud.formalMechanismTag && (
+                          <span className="text-[11px] text-[#A8A090]">
+                            {c05Hud.formalMechanismTag}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                        {c05Hud.items.map((item) => (
+                          <span
+                            key={item.label}
+                            className={
+                              item.tone === 'cinnabar'
+                                ? 'text-[#E07A68] font-medium'
+                                : item.tone === 'jade'
+                                  ? 'text-[#6CC48F] font-medium'
+                                  : item.tone === 'blue'
+                                    ? 'text-[#9AC6E8] font-medium'
+                                    : 'text-[#E2C896]'
+                            }
+                          >
+                            {item.label}：{item.value}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div>
                   <div className="flex justify-between text-xs mb-1">
@@ -415,6 +580,63 @@ export const CombatView: React.FC<CombatViewProps> = ({
                 <div
                   className="absolute top-0 bottom-0 w-0.5 bg-[#F5EFE3]/80"
                   style={{ left: `${V11_CORRUPTION_CRITICAL_THRESHOLD}%` }}
+                />
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Volume 12 Live Corruption & Mechanism Telemetry Strip (only on V12 maps) */}
+        {isV12Map(state.currentMapId) && state.volume12?.enteredAt && (() => {
+          const v12Corr = Number(state.volume12.v12Corruption) || 0;
+          const v12Resist = getV12CorruptionResistance(state);
+          const envEval = evaluateV12CorruptionEnvMultiplier(state, state.currentMapId);
+          const activeMonId =
+            state.combat.activeMonsterId ??
+            (state.activity.type === 'combat' ? state.activity.monsterId : undefined);
+          const activeMon = activeMonId ? getDisplayMonster(state, activeMonId) : undefined;
+          const mechFactor = activeMon ? evaluateV12CombatMechFactor(state, activeMon) : null;
+          return (
+            <div
+              data-testid="combat-v12-corruption-strip"
+              className="p-3 bg-[#191B26] border border-[#9B8AD4]/30 rounded-xs space-y-1.5 text-xs"
+            >
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="font-semibold text-[#C8BEE8]">十二卷高原侵蚀与机制监测</span>
+                  <span className={`font-num font-bold ${v12Corr >= 80 ? 'text-[#E07A68]' : v12Corr >= 50 ? 'text-[#E0A96D]' : 'text-[#67B996]'}`}>
+                    {v12Corr.toFixed(1)} / 100
+                  </span>
+                  <span className="font-num text-[11px] text-[#9FD6B9]">
+                    抗蚀 {(v12Resist * 100).toFixed(0)}% / {(V12_CORRUPTION_RESIST_CAP * 100).toFixed(0)}%
+                  </span>
+                  <span className="font-num text-[11px] text-[#E2C896]">
+                    环境乘区 {envEval.finalEnvMult.toFixed(2)}×
+                  </span>
+                  {mechFactor && (
+                    <span className="font-num text-[11px] text-[#A8A090]">
+                      η_mech 攻 {mechFactor.offenseMult.toFixed(2)}× / 承伤 {mechFactor.defenseTakenMult.toFixed(2)}×
+                    </span>
+                  )}
+                </div>
+                {onOpenVolume12 && (
+                  <button
+                    type="button"
+                    data-testid="combat-open-v12-terminal"
+                    onClick={onOpenVolume12}
+                    className="text-[11px] text-[#C9A96E] hover:underline cursor-pointer"
+                  >
+                    前往高原终端净蚀
+                  </button>
+                )}
+              </div>
+              <div className="relative h-1.5 bg-[#0F1218] rounded-xs overflow-hidden">
+                <div
+                  className="h-full transition-all"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, v12Corr))}%`,
+                    backgroundColor: v12Corr >= 80 ? '#E07A68' : v12Corr >= 50 ? '#E0A96D' : '#9B8AD4',
+                  }}
                 />
               </div>
             </div>

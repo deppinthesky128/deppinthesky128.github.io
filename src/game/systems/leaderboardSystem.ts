@@ -17,6 +17,7 @@ import { getRealmByIndex } from '../data/realms';
 import { GameState } from '../types';
 import { getDisplayMap, isModEnabled } from './modSystem';
 import { computeDerivedStats } from './statsSystem';
+import { checkGlobalStateMutationAllowed } from './volume12System';
 
 export type LeaderboardMode = 'vanilla' | 'perfect_zhetian';
 export type LeaderboardSortTab = 'power' | 'realm' | 'exploration';
@@ -93,18 +94,22 @@ export function getRealmDisplayNameForLeaderboard(realmIndex: number): string {
  */
 export function syncLeaderboardPeakCombatPower(
   state: GameState,
-  derivedCombatPower?: number
+  derivedCombatPower?: number,
+  _now?: number
 ): number {
-  const currentPower =
-    typeof derivedCombatPower === 'number'
-      ? derivedCombatPower
-      : computeDerivedStats(state).combatPower;
   const existingPeak =
     typeof state.leaderboard?.peakCombatPower === 'number' &&
     Number.isFinite(state.leaderboard.peakCombatPower) &&
     state.leaderboard.peakCombatPower > 0
       ? state.leaderboard.peakCombatPower
       : 0;
+  if (!checkGlobalStateMutationAllowed(state, '同步战力峰值').allowed) {
+    return existingPeak;
+  }
+  const currentPower =
+    typeof derivedCombatPower === 'number'
+      ? derivedCombatPower
+      : computeDerivedStats(state).combatPower;
   const validCurrent =
     Number.isFinite(currentPower) && currentPower > 0 ? Math.round(currentPower) : 0;
   const nextPeak = Math.max(existingPeak, validCurrent);
@@ -310,8 +315,11 @@ export function buildLeaderboardSubmission(
 
 export function getLeaderboardCooldownRemainingSec(
   state: GameState,
-  now = Date.now()
+  now: number
 ): number {
+  if (typeof now !== 'number' || !Number.isFinite(now) || now <= 0) {
+    return 0;
+  }
   const lastAt = state.leaderboard?.lastSubmittedAt;
   if (typeof lastAt !== 'number' || !Number.isFinite(lastAt) || lastAt <= 0) {
     return 0;

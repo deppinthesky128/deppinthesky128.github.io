@@ -21,6 +21,15 @@ import {
   getPlayerPetMaxLevel,
   getQuestAcceptLockHint,
 } from '../game/systems/questSystem';
+import {
+  VOLUME12_C03_SIDE_QUEST_MAP,
+  getV12C03MainQuestProgressSnapshot,
+} from '../game/systems/volume12Content03System';
+import {
+  VOLUME12_C04_SIDE_QUEST_MAP,
+  getV12C04AllChapterChallengeStatuses,
+  getV12C04MainQuestProgressSnapshot,
+} from '../game/systems/volume12Content04System';
 import { getTechniqueUpgradeCost } from '../game/systems/realmSystem';
 import {
   exportEncryptedSave,
@@ -197,6 +206,10 @@ export const ProgressionViews: React.FC<ProgressionViewsProps> = ({
             const entry = state.quests[q.id];
             const canAccept = canAcceptQuest(state, q.id);
             const lockHint = !entry && !canAccept ? getQuestAcceptLockHint(state, q) : '';
+            const c03MainSnap = getV12C03MainQuestProgressSnapshot(state, q.id);
+            const c03SideSpec = VOLUME12_C03_SIDE_QUEST_MAP[q.id];
+            const c04MainSnap = getV12C04MainQuestProgressSnapshot(state, q.id);
+            const c04SideSpec = VOLUME12_C04_SIDE_QUEST_MAP[q.id];
             const typeLabel =
               q.type === 'main'
                 ? '主线'
@@ -212,8 +225,18 @@ export const ProgressionViews: React.FC<ProgressionViewsProps> = ({
                 className="p-4 bg-[#151921] border border-[#E8E2D5]/8 rounded-xs flex flex-col md:flex-row md:items-center justify-between gap-4"
               >
                 <div className="space-y-1.5">
-                  <div className="flex items-baseline gap-2">
+                  <div className="flex items-baseline gap-2 flex-wrap">
                     <span className="text-xs text-[#C9A96E] font-medium">[{typeLabel}]</span>
+                    {c03MainSnap && (
+                      <span className="text-[11px] px-1.5 py-0.5 bg-[#C9A96E]/15 text-[#E2C896] rounded-xs">
+                        {c03MainSnap.chapterTitle}
+                      </span>
+                    )}
+                    {c04MainSnap && (
+                      <span className="text-[11px] px-1.5 py-0.5 bg-[#C9A96E]/15 text-[#E2C896] rounded-xs">
+                        {c04MainSnap.chapterTitle}
+                      </span>
+                    )}
                     <h2 className="font-serif-title text-base font-bold text-[#F5EFE3]">
                       {q.title}
                     </h2>
@@ -236,6 +259,58 @@ export const ProgressionViews: React.FC<ProgressionViewsProps> = ({
                       );
                     })}
                   </div>
+                  {c03MainSnap && c03MainSnap.appendedTotalCount > 0 && (
+                    <div
+                      data-testid={`c03-main-tracker-${q.id}`}
+                      className="mt-1.5 p-2 bg-[#11151C] border border-[#C9A96E]/25 rounded-xs text-[11px] space-y-1"
+                    >
+                      <div className="text-[#C9A96E] font-medium">
+                        {c03MainSnap.chapterTitle}深化目标（外围追加 {c03MainSnap.appendedCompletedCount}/{c03MainSnap.appendedTotalCount} · 合计 {c03MainSnap.totalCompletedCount}/{c03MainSnap.totalObjectiveCount}）
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1 font-num">
+                        {c03MainSnap.objectives
+                          .filter((o) => o.kind === 'appended')
+                          .map((o) => (
+                            <span
+                              key={o.targetId}
+                              className={
+                                o.blockedStage
+                                  ? 'text-[#E2C896]'
+                                  : o.done
+                                    ? 'text-[#67B996]'
+                                    : 'text-[#A8A090]'
+                              }
+                            >
+                              {o.targetName}：{o.current}/{o.required}
+                              {o.blockedStage ? `（待 ${o.blockedStage} 激活 · 不阻塞主线）` : ''}
+                            </span>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                  {c04MainSnap && c04MainSnap.appendedTotalCount > 0 && (
+                    <div
+                      data-testid={`c04-main-tracker-${q.id}`}
+                      className="mt-1.5 p-2 bg-[#11151C] border border-[#C9A96E]/25 rounded-xs text-[11px] space-y-1"
+                    >
+                      <div className="text-[#C9A96E] font-medium">
+                        {c04MainSnap.chapterTitle}核心深化目标（追加 {c04MainSnap.appendedCompletedCount}/{c04MainSnap.appendedTotalCount} · 合计 {c04MainSnap.totalCompletedCount}/{c04MainSnap.totalObjectiveCount} · 兼容旧档不回锁）
+                      </div>
+                      <div className="flex flex-wrap gap-x-3 gap-y-1 font-num">
+                        {c04MainSnap.objectives
+                          .filter((o) => o.kind === 'appended')
+                          .map((o) => (
+                            <span
+                              key={o.targetId}
+                              className={o.done ? 'text-[#67B996]' : 'text-[#A8A090]'}
+                            >
+                              {o.targetName}：{o.current}/{o.required}
+                              {o.explicitAuthorityTracking ? ' [权能显性追踪]' : ''}
+                            </span>
+                          ))}
+                      </div>
+                    </div>
+                  )}
                   <div className="text-[11px] text-[#8E8677]">
                     奖励：
                     {[
@@ -246,6 +321,24 @@ export const ProgressionViews: React.FC<ProgressionViewsProps> = ({
                       ...(q.rewards.items ?? []).map(
                         (it) => `${getDisplayItem(state, it.itemId)?.name ?? it.itemId}×${it.count}`
                       ),
+                      c03SideSpec
+                        ? `遗物权益：${c03SideSpec.rewards.relicName}${
+                            state.volume12?.c03Relics?.[c03SideSpec.rewards.relicId]
+                              ? '（已收录外围图鉴）'
+                              : entry?.status === 'claimed'
+                                ? '（可于外围总览补领）'
+                                : '（领奖后自动收录）'
+                          }`
+                        : null,
+                      c04SideSpec
+                        ? `遗物权益：${c04SideSpec.rewards.relicName}${
+                            state.volume12?.c04Relics?.[c04SideSpec.rewards.relicId]
+                              ? '（已收录核心图鉴）'
+                              : entry?.status === 'claimed'
+                                ? '（可于核心总览补领）'
+                                : '（领奖后自动收录）'
+                          }`
+                        : null,
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -291,6 +384,40 @@ export const ProgressionViews: React.FC<ProgressionViewsProps> = ({
             );
           })}
         </div>
+        {isModEnabled(state, 'perfect_zhetian') && state.volume12?.enteredAt && (
+          <section
+            data-testid="c04-chapter-challenges-panel"
+            className="p-4 bg-[#151921] border border-[#C9A96E]/30 rounded-xs space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-serif-title text-sm font-bold text-[#F5EFE3]">
+                高原核心章节独立挑战（万帝镇守使 · 十殿亲随 · 深渊投影）
+              </h2>
+              <span className="text-[11px] text-[#9CA6B8]">
+                不阻塞主线领奖、P6/P7 权能或 XII-22 入口 · 首领实战与战前削弱已启用
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+              {getV12C04AllChapterChallengeStatuses(state).map((chg) => (
+                <div
+                  key={chg.config!.challengeId}
+                  data-testid={`c04-quest-challenge-${chg.config!.challengeId}`}
+                  className="p-3 bg-[#10141C] border border-[#E8E2D5]/10 rounded-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2 font-semibold text-[#E2C896]">
+                    <span>{chg.config!.name}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-xs bg-[#242934] text-[#BDB5A5]">
+                      待 {chg.pendingStage}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#9CA6B8] font-num">
+                    完成进度：{chg.defeatedTargetCount} / {chg.requiredTargetCount}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
     );
   }
@@ -635,7 +762,7 @@ export const ProgressionViews: React.FC<ProgressionViewsProps> = ({
   // SETTINGS & SAVE MANAGEMENT
   const handleCopyExport = () => {
     try {
-      const token = exportEncryptedSave(state);
+      const token = exportEncryptedSave(state, Date.now());
       setImportText(token);
       setConfirmImportOverwrite(false);
       if (navigator.clipboard?.writeText) {

@@ -9,6 +9,7 @@ import {
   VOLUME11_NODES,
   VOLUME11_QUESTS,
 } from './data/aboveHeavensWorldData';
+import { VOLUME12_NODES, VOLUME12_QUESTS } from './data/volume12WorldData';
 import { EXPLORATION_NODES } from './data/explorationData';
 import { MAPS } from './data/maps';
 import { REALMS } from './data/realms';
@@ -72,7 +73,7 @@ function installMockStorage(): void {
 }
 
 function createV11TestState(name = 'C1测试行者'): GameState {
-  const state = createInitialGameState(name);
+  const state = createInitialGameState(name, { now: Date.now() });
   toggleModPack(state, 'perfect_zhetian', true);
   state.realmIndex = 28;
   state.stage = 'immortal';
@@ -616,9 +617,11 @@ describe('Stage XI-17-P2-F3-C1: Civilization Tier Gate, Safe Plain-Object Guards
 
     // Final integrated F3 content totals coexist cleanly with C1 civ tier gate
     assert.equal(VOLUME11_QUESTS.length, 67);
-    assert.equal(QUESTS.length, 128);
+    assert.equal(QUESTS.filter((q) => !q.id.startsWith('q_v12_')).length, 128);
+    assert.equal(QUESTS.length, 128 + VOLUME12_QUESTS.length);
     assert.equal(VOLUME11_NODES.length, 250);
-    assert.equal(EXPLORATION_NODES.length, 607);
+    assert.equal(EXPLORATION_NODES.filter((n) => !n.id.startsWith('node_v12_')).length, 607);
+    assert.equal(EXPLORATION_NODES.length, 607 + VOLUME12_NODES.length);
     assert.equal(VOLUME11_QUESTS.filter((q) => q.type === 'side').length, 32);
 
     // DV25..DV30 calibrated to P2-F3, single registration, sellPrice === 0, exact 1:1 C2 hidden node drops
@@ -665,7 +668,7 @@ describe('Stage XI-17-P2-F3-C1: Civilization Tier Gate, Safe Plain-Object Guards
     assert.equal(countXiCivilizationsAtLeastTier(slot1State, 2), 3);
 
     assert.equal(trySaveGameToSlot('slot_1', slot1State, { now: 50_000 }).ok, true);
-    const slot2Clean = createInitialGameState('槽位2普通');
+    const slot2Clean = createInitialGameState('槽位2普通', { now: Date.now() });
     assert.equal(trySaveGameToSlot('slot_2', slot2Clean, { now: 50_000 }).ok, true);
 
     // Mod OFF strips aboveHeavens safely & Mod ON restores without data loss
@@ -675,15 +678,15 @@ describe('Stage XI-17-P2-F3-C1: Civilization Tier Gate, Safe Plain-Object Guards
     assert.equal(toggleModPack(slot1State, 'perfect_zhetian', true, { bypassRealmLock: true }).ok, true);
     assert.equal(countXiCivilizationsAtLeastTier(slot1State, 2), 3);
 
-    const token = exportEncryptedSave(slot1State);
-    const imp = importEncryptedSave(token);
+    const token = exportEncryptedSave(slot1State, Date.now());
+    const imp = importEncryptedSave(token, Date.now());
     assert.equal(imp.ok, true);
     if (imp.ok) {
       assert.equal(countXiCivilizationsAtLeastTier(imp.state, 2), 3);
       assert.equal(countXiCivilizationsAtLeastTier(imp.state, 1), 4);
     }
 
-    const loaded2 = loadSaveSlot('slot_2');
+    const loaded2 = loadSaveSlot('slot_2', Date.now());
     assert.equal(loaded2.ok, true);
     if (loaded2.ok) {
       assert.equal(loaded2.state.aboveHeavens, undefined);

@@ -1,6 +1,8 @@
 import { MAPS, MONSTERS } from '../data/maps';
 import type { BossCategory, GameState, MapDefinition, MonsterDefinition } from '../types';
 import { getDisplayMap, getDisplayMonster, isModEnabled } from './modSystem';
+import { checkV12CopperCoffinLordUnlock } from './volume12System';
+import { resolveV12C06CopperCoffinChallengeAccess } from './volume12Content06State';
 
 export const ALL_BOSS_CATEGORIES: readonly BossCategory[] = [
   'zhenxian',
@@ -233,7 +235,10 @@ export function getBreakthroughBossSourcesForCategory(
     if (map.modId && !isModEnabled(state, map.modId)) continue;
 
     if (monster.prereqBossId && !state.defeatedBosses.includes(monster.prereqBossId)) continue;
-    if (
+    if (monster.id === 'special_boss_copper_coffin_lord') {
+      if (!resolveV12C06CopperCoffinChallengeAccess(state).allowed) continue;
+      if (!checkV12CopperCoffinLordUnlock(state).unlocked) continue;
+    } else if (
       monster.prereqBossIds &&
       monster.prereqBossIds.length > 0 &&
       monster.prereqBossIds.some((id) => !state.defeatedBosses.includes(id))

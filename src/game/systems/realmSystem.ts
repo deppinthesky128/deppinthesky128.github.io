@@ -1,4 +1,5 @@
 import { BOSS_CATEGORY_TO_MARROW_ID } from '../data/ascensionGearChainData';
+import { getV12C06BeyondPillConfig } from '../data/volume12Content06FrozenData';
 import { ITEMS } from '../data/items';
 import { MAPS, MONSTERS, NPCS } from '../data/maps';
 import { ELEMENT_LABELS, getRealmByIndex, REALMS, ROOT_QUALITY_META } from '../data/realms';
@@ -17,7 +18,8 @@ import { syncAllWorldLore } from './characterAppearanceSystem';
 import { ensureCombatBuildState } from './combatBuildSystem';
 import { rollSpiritRoots, upgradeSpiritRootQuality } from './elementSystem';
 import { getMapExplorationStatus } from './explorationSystem';
-import { getItemCount, removeItemFromInventory } from './inventorySystem';
+import { getItemCount, isPermanentlyNonDisposableItemId, removeItemFromInventory } from './inventorySystem';
+import { V12_C06_MODULE_WIRING } from './volume12Content06State';
 import { syncDaoTreePointsForRealm } from './daoTreeSystem';
 import {
   freezeModRealmStatusOnBreakthrough,
@@ -46,6 +48,7 @@ import {
   VALID_BASE_ATTRIBUTES,
 } from './statsSystem';
 import { countOwnedTalentsByTier } from './talentsSystem';
+import { checkGlobalStateMutationAllowed } from './volume12System';
 
 const ALL_GATHERING_SKILLS: SkillId[] = [
   'mining',
@@ -489,6 +492,14 @@ export function attemptRealmBreakthrough(
   state: GameState,
   rng: () => number = Math.random
 ): { ok: boolean; awakenedImmortal: boolean; newRealmName?: string; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '境界突破');
+  if (!writeGate.allowed) {
+    return {
+      ok: false,
+      awakenedImmortal: false,
+      reason: writeGate.reason,
+    };
+  }
   const check = checkBreakthroughRequirements(state);
   if (!check.canBreakthrough) {
     return {
@@ -578,6 +589,9 @@ export function allocateAttributePoint(
   attr: keyof BaseAttributes,
   amount = 1
 ): boolean {
+  if (!checkGlobalStateMutationAllowed(state, '分配属性点').allowed) {
+    return false;
+  }
   // 1. Validate attribute key against explicit whitelist (prevents prototype pollution / invalid keys)
   if (
     typeof attr !== 'string' ||
@@ -650,10 +664,23 @@ export function useConsumableItem(
   uid: string,
   qty = 1
 ): { ok: boolean; message: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '使用消耗品');
+  if (!writeGate.allowed) {
+    return { ok: false, message: writeGate.reason ?? '当前存档处于全局只读终局态。' };
+  }
   const entry = state.inventory.find((i) => i.uid === uid);
   if (!entry) return { ok: false, message: '未找到该物品。' };
+  if (isPermanentlyNonDisposableItemId(entry.itemId)) {
+    return { ok: false, message: '该物品为永久终局纪念信物，不可消耗使用。' };
+  }
   const def = ITEMS[entry.itemId];
   if (!def?.consumeEffect) return { ok: false, message: '该物品不可直接使用。' };
+  if (
+    def.id === 'pill_v12_clear_origin_elixir' ||
+    def.id === 'pill_v12_pure_lotus_dew'
+  ) {
+    return { ok: false, message: '第十二卷净蚀丹药请通过专用服药入口使用。' };
+  }
 
   const eff = def.consumeEffect;
   const stats = computeDerivedStats(state);
@@ -694,6 +721,7 @@ export function useConsumableItem(
     1,
     Math.min(entry.quantity, Math.floor(Number.isFinite(qty) ? qty : 1))
   );
+  let consumedQty = safeQty;
 
   const msgParts: string[] = [];
   if (eff.beyondDaoBonus) {
@@ -717,35 +745,80 @@ export function useConsumableItem(
       hitRatePct: '永久命中率',
       dodgeRatePct: '永久闪避率',
     };
-    state.beyondDaoBonuses[eff.beyondDaoBonus] = Number(
-      ((state.beyondDaoBonuses[eff.beyondDaoBonus] ?? 0) + 0.01 * safeQty).toFixed(4)
-    );
-    msgParts.push(`【祭道之上·无视上限】${bonusLabels[eff.beyondDaoBonus]} +${safeQty}%`);
+
+    // WP-E14 ~ WP-E16: Unified Beyond Pill Cap Enforcement (zero clawback on legacy over-cap, partial batch remainder preserved)
+    const pillCfg = getV12C06BeyondPillConfig();
+    const bonusKeyToPillId: Record<NonNullable<typeof eff.beyondDaoBonus>, keyof typeof pillCfg.caps> = {
+      atkPct: 'pill_beyond_atk',
+      defPct: 'pill_beyond_def',
+      maxHpPct: 'pill_beyond_hp',
+      maxQiPct: 'pill_beyond_qi',
+      critDmgPct: 'pill_beyond_critdmg',
+      hitRatePct: 'pill_beyond_hit',
+      dodgeRatePct: 'pill_beyond_dodge',
+    };
+    const matchedPillId = bonusKeyToPillId[eff.beyondDaoBonus];
+    const cap = pillCfg.caps[matchedPillId];
+    if (V12_C06_MODULE_WIRING.beyondPillCap && typeof cap === 'number') {
+      const fromBonus = Math.max(
+        0,
+        Math.round((state.beyondDaoBonuses[eff.beyondDaoBonus] ?? 0) / 0.01 + 1e-6)
+      );
+      const fromC06 = Math.max(
+        0,
+        Math.floor(state.volume12?.c06?.beyondPillConsumed?.[matchedPillId] ?? 0)
+      );
+      const currentConsumed = Math.max(fromBonus, fromC06);
+      if (currentConsumed >= cap) {
+        return {
+          ok: false,
+          message: `【${def.name}】已达服用上限（${currentConsumed}/${cap}）${currentConsumed > cap ? '，历史超上限加成已完整保留' : ''}，无法继续服用。`,
+        };
+      }
+      const remainingCap = cap - currentConsumed;
+      consumedQty = Math.min(safeQty, remainingCap);
+      const nextCount = currentConsumed + consumedQty;
+      state.beyondDaoBonuses[eff.beyondDaoBonus] = Number(
+        ((state.beyondDaoBonuses[eff.beyondDaoBonus] ?? 0) + 0.01 * consumedQty).toFixed(4)
+      );
+      if (state.volume12?.c06?.beyondPillConsumed) {
+        state.volume12.c06.beyondPillConsumed[matchedPillId] = nextCount;
+      }
+      const leftover = safeQty - consumedQty;
+      msgParts.push(
+        `【祭道超脱】${bonusLabels[eff.beyondDaoBonus]} +${consumedQty}%（进度 ${nextCount}/${cap}${leftover > 0 ? `，剩余 ${leftover} 枚保留在背包` : ''}）`
+      );
+    } else {
+      state.beyondDaoBonuses[eff.beyondDaoBonus] = Number(
+        ((state.beyondDaoBonuses[eff.beyondDaoBonus] ?? 0) + 0.01 * consumedQty).toFixed(4)
+      );
+      msgParts.push(`【祭道之上·无视上限】${bonusLabels[eff.beyondDaoBonus]} +${consumedQty}%`);
+    }
   }
   if (eff.healHp) {
-    const totalHealHp = eff.healHp * safeQty;
+    const totalHealHp = eff.healHp * consumedQty;
     state.currentHp = Math.min(stats.maxHp, state.currentHp + totalHealHp);
     msgParts.push(`气血 +${formatCompactCn(totalHealHp)}`);
   }
   if (eff.healQi) {
-    const totalHealQi = eff.healQi * safeQty;
+    const totalHealQi = eff.healQi * consumedQty;
     state.currentQi = Math.min(stats.maxQi, state.currentQi + totalHealQi);
     msgParts.push(`内力 +${formatCompactCn(totalHealQi)}`);
   }
   if (eff.cultivationXp) {
-    const totalCult = eff.cultivationXp * safeQty;
+    const totalCult = eff.cultivationXp * consumedQty;
     state.cultivationXp += totalCult;
     msgParts.push(`修为 +${formatCompactCn(totalCult)}`);
   }
   if (eff.spiritStones) {
-    const totalStones = eff.spiritStones * safeQty;
+    const totalStones = eff.spiritStones * consumedQty;
     state.spiritRoot.spiritStones += totalStones;
     msgParts.push(`灵石 +${formatCompactCn(totalStones)}`);
   }
   if (eff.combatBuff) {
     const cb = ensureCombatBuildState(state);
     const b = eff.combatBuff;
-    const addedSec = b.durationSec * safeQty;
+    const addedSec = b.durationSec * consumedQty;
     const existing = cb.activeBuffs.find((x) => x.id === b.id);
     if (existing) {
       existing.remainingSec += addedSec;
@@ -764,19 +837,21 @@ export function useConsumableItem(
     msgParts.push(`战斗增益【${b.name}】(+${addedSec}秒)`);
   }
 
-  removeItemFromInventory(state, def.id, safeQty);
+  removeItemFromInventory(state, def.id, consumedQty);
   if (eff.beyondDaoBonus) {
     const nextStats = computeDerivedStats(state);
     state.currentHp = Math.min(nextStats.maxHp, Math.max(state.currentHp, Math.round(nextStats.maxHp * 0.5)));
     state.currentQi = Math.min(nextStats.maxQi, Math.max(state.currentQi, Math.round(nextStats.maxQi * 0.5)));
   }
-  const qtySuffix = safeQty > 1 ? ` ×${safeQty}` : '';
+  const qtySuffix = consumedQty > 1 ? ` ×${consumedQty}` : '';
   const summary = `使用【${def.name}${qtySuffix}】：${msgParts.join('，')}`;
   appendLog(state, 'system', summary, eff.beyondDaoBonus ? 'rare' : 'jade');
   return { ok: true, message: summary };
 }
 
 export function unlockTechnique(state: GameState, techId: string): boolean {
+  const writeGate = checkGlobalStateMutationAllowed(state, '习得功法');
+  if (!writeGate.allowed) return false;
   if (!TECHNIQUES[techId]) return false;
   if (state.techniques[techId]) return false;
   const maxSlots = getUnlockedTechniqueSlots(state.realmIndex);
@@ -799,6 +874,10 @@ export function toggleTechniqueEquip(
   state: GameState,
   techId: string
 ): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '运转/卸下功法');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   const tp = state.techniques[techId];
   if (!tp) return { ok: false, reason: '尚未习得此功法。' };
   if (!isTechniqueActive(state, techId)) {
@@ -823,6 +902,10 @@ export function upgradeTechniqueLevel(
   state: GameState,
   techId: string
 ): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '提升功法重数');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   const tp = state.techniques[techId];
   const def = TECHNIQUES[techId];
   if (!tp || !def) return { ok: false, reason: '功法不存在。' };
@@ -846,6 +929,10 @@ export function refineSpiritRoot(
   state: GameState,
   element: ElementType
 ): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '温养灵根');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   if (!state.spiritRoot.awakened) {
     return { ok: false, reason: '尚未觉醒五行灵根。' };
   }

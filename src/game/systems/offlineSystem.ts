@@ -5,7 +5,13 @@ import { MAPS, MONSTERS } from '../data/maps';
 import { CRAFTING_RECIPES, GATHERING_ACTIONS, SKILLS } from '../data/skills';
 import { TALENTS } from '../data/talentsData';
 import { TECHNIQUES } from '../data/techniques';
-import { GameState, OfflineReport, SkillId } from '../types';
+import {
+  GameState,
+  GatheringAction,
+  OfflineReport,
+  SkillId,
+  V12GatherCompletionCredential,
+} from '../types';
 import { recordBossCategoryKill, resolveBossCategory } from './bossCategorySystem';
 import { recordCharacterSideQuestKill, syncAllWorldLore } from './characterAppearanceSystem';
 import { ensureCombatBuildState, getActiveSkillsForStrategy } from './combatBuildSystem';
@@ -14,6 +20,19 @@ import {
   getEffectiveRespawnSec,
   resolveCombatDefeatRetreatTarget,
 } from './combatSystem';
+import { clearV12C05CombatRuntime } from './volume12C05CombatMech';
+import { clearV12C06CombatRuntime } from './volume12C06CombatMech';
+import { isV12C06EntityId } from '../data/volume12Content06FrozenData';
+import { settleV12C05CombatVictoryRewards } from './volume12Content05System';
+import { settleV12C06PurificationIdleCycles } from './volume12Content06System';
+import {
+  abortCopperCoffinInFlightSession,
+  isCopperCoffinBossTarget,
+  isLegacyCopperCoffinTarget,
+  sanitizeLegacyCopperCoffinActivity,
+  V12_C06_COPPER_COFFIN_ONLINE_ONLY_REASON,
+  V12_C06_COPPER_COFFIN_UNAVAILABLE_REASON,
+} from './volume12Content06State';
 import { getElementCombatMultiplier } from './elementSystem';
 import { computeDaoOfflineModifiers, hasDaoKeystone } from './daoTreeSystem';
 import { tickExplorationTimers } from './explorationSystem';
@@ -69,6 +88,9 @@ import {
   isMultiPhaseMonster,
   simulateOfflineMultiPhaseBossEncounter,
 } from './bossPhaseEngine';
+import { isV12C03CombatMechMonster } from './volume12C03CombatMech';
+import { clearV12C04CombatRuntime, isV12C04CombatMechMonster } from './volume12C04CombatMech';
+import { evaluateV12C03RevivalEffectiveParams } from './volume12Content03System';
 import { grantPlotFlag } from './plotProgressSystem';
 import {
   computeTimeToCriticalRetreat,
@@ -77,8 +99,411 @@ import {
   isV11Map,
   settleV11CorruptionExposure,
 } from './v11CorruptionSystem';
+import {
+  isV12OnlineOnlyEndgameTarget,
+  VOLUME12_ALTAR_FINAL_MAP_ID,
+} from '../data/volume12WorldData';
+import {
+  advanceAltarBreakWindow,
+  checkGlobalSaveWriteAccess,
+  checkV12GatheringAccess,
+  checkV12OperationAuthority,
+  checkV12RecipeAuthority,
+  evaluateV12CombatMechFactor,
+  isOfficialV12GatheringAction,
+  isV12Map,
+  isValidNowTimestamp,
+  MAX_V12_OFFLINE_GATHER_COMPLETIONS,
+  prepareV12GatherResonancePlan,
+  PreparedV12GatherResonancePlan,
+  recordV12CombatVictory,
+  resolveUnifiedOfflineWindow,
+  runWithV12OfflineSettlementContext,
+  sanitizeV12GatherResonanceLastSettledAt,
+  sanitizeV12GatherResonanceProgress,
+  sanitizeV12WindowLastTickAt,
+  settleV12CorruptionExposure,
+  syncVolume12Progress,
+  UnifiedOfflineWindowResult,
+  V12_WINDOW_MAX_CREDIBLE_CLOCK_MS,
+  validateV12GatherSettlePermissions,
+} from './volume12System';
 
 export const MAX_OFFLINE_SECONDS = 24 * 60 * 60; // 24 hours cap
+
+const issuedOfflineV12GatherCredentials = new WeakMap<
+  V12GatherCompletionCredential,
+  {
+    readonly plan: PreparedV12GatherResonancePlan;
+    consumed: boolean;
+  }
+>();
+
+interface OfflineGatherBatchInternalResult {
+  valid: boolean;
+  settled: boolean;
+  action?: GatheringAction;
+  completions: number;
+  totalOut: number;
+  mBonus?: ReturnType<typeof getMasteryBonuses>;
+  gBonus?: ReturnType<typeof getGatheringSkillBonuses>;
+  resonanceBonus: {
+    triggered: boolean;
+    bonusCount: number;
+    itemId: string | null;
+    prevProgress: number;
+    nextProgress: number;
+  };
+}
+
+function commitOfflineV12GatherPlanAtomic(
+  state: GameState,
+  action: GatheringAction,
+  params: {
+    completions: number;
+    offlineBatchId: string;
+    batchEndAt: number;
+    now: number;
+  }
+): {
+  ok: boolean;
+  triggered: boolean;
+  bonusCount: number;
+  itemId: string | null;
+  prevProgress: number;
+  nextProgress: number;
+} {
+  const prevProgress = sanitizeV12GatherResonanceProgress(
+    state.volume12?.v12GatherResonanceProgress
+  );
+  const noop = {
+    ok: false,
+    triggered: false,
+    bonusCount: 0,
+    itemId: null,
+    prevProgress,
+    nextProgress: prevProgress,
+  };
+  const plan = prepareV12GatherResonancePlan(state, action, {
+    source: 'offline',
+    verifiedCompletions: params.completions,
+    offlineBatchId: params.offlineBatchId,
+    batchEndAt: params.batchEndAt,
+    now: params.now,
+  });
+  if (!plan) {
+    return noop;
+  }
+
+  const credential: V12GatherCompletionCredential = Object.freeze({
+    credentialId: plan.credentialId,
+    saveId: plan.saveId,
+    saveVersion: plan.saveVersion,
+    modId: 'perfect_zhetian',
+    modEnabled: true,
+    actionId: plan.actionId,
+    actionModId: plan.actionModId,
+    mapId: plan.mapId,
+    outputItemId: plan.outputItemId,
+    source: 'offline',
+    offlineBatchId: plan.offlineBatchId,
+    verifiedCompletions: plan.verifiedCompletions,
+    issuedAt: plan.issuedAt,
+    consumed: false,
+  });
+  issuedOfflineV12GatherCredentials.set(credential, { plan, consumed: false });
+
+  const reg = issuedOfflineV12GatherCredentials.get(credential);
+  if (
+    !reg ||
+    reg.consumed ||
+    credential.consumed ||
+    reg.plan.credentialId !== credential.credentialId ||
+    state.saveId?.trim() !== reg.plan.saveId ||
+    (typeof state.version === 'number' ? state.version : 0) !== reg.plan.saveVersion ||
+    !validateV12GatherSettlePermissions(state, action, params.now).ok
+  ) {
+    return noop;
+  }
+
+  const v12 = state.volume12!;
+  const beforeQty = getItemCount(state, reg.plan.bonusItemId);
+  if (
+    !Number.isSafeInteger(beforeQty) ||
+    beforeQty < 0 ||
+    reg.plan.bonusCount > Number.MAX_SAFE_INTEGER - beforeQty
+  ) {
+    return noop;
+  }
+  if (reg.plan.bonusCount > 0) {
+    const added = addItemToInventory(state, reg.plan.bonusItemId, reg.plan.bonusCount);
+    const afterQty = getItemCount(state, reg.plan.bonusItemId);
+    if (!added || !Number.isSafeInteger(afterQty) || afterQty !== beforeQty + reg.plan.bonusCount) {
+      return noop;
+    }
+  }
+
+  v12.v12GatherResonanceProgress = reg.plan.nextProgress;
+  reg.consumed = true;
+  v12.v12GatherResonanceNextSeq = Math.max(reg.plan.prevNextSeq, reg.plan.seq);
+  v12.v12GatherResonanceLastSettledSeq = Math.max(reg.plan.prevLastSettledSeq, reg.plan.seq);
+  if (reg.plan.watermarkAdvance <= V12_WINDOW_MAX_CREDIBLE_CLOCK_MS) {
+    v12.v12GatherResonanceLastSettledAt = Math.max(
+      reg.plan.prevLastSettledAt,
+      reg.plan.watermarkAdvance
+    );
+  }
+  v12.v12GatherResonanceSettledIds = [...reg.plan.nextSettledIds];
+
+  return {
+    ok: true,
+    triggered: reg.plan.bonusCount > 0,
+    bonusCount: reg.plan.bonusCount,
+    itemId: reg.plan.bonusCount > 0 ? reg.plan.bonusItemId : null,
+    prevProgress: reg.plan.prevProgress,
+    nextProgress: reg.plan.nextProgress,
+  };
+}
+
+function executeOfflineGatheringBatchInternal(
+  state: GameState,
+  options: {
+    now: number;
+    win: UnifiedOfflineWindowResult;
+    maxGatherSec?: number;
+  }
+): OfflineGatherBatchInternalResult {
+  const prevProgress = sanitizeV12GatherResonanceProgress(
+    state.volume12?.v12GatherResonanceProgress
+  );
+  const emptyResonance: {
+    triggered: boolean;
+    bonusCount: number;
+    itemId: string | null;
+    prevProgress: number;
+    nextProgress: number;
+  } = {
+    triggered: false,
+    bonusCount: 0,
+    itemId: null,
+    prevProgress,
+    nextProgress: prevProgress,
+  };
+  if (
+    !options ||
+    !options.win ||
+    !isValidNowTimestamp(options.now) ||
+    options.now > V12_WINDOW_MAX_CREDIBLE_CLOCK_MS
+  ) {
+    return {
+      valid: false,
+      settled: false,
+      completions: 0,
+      totalOut: 0,
+      resonanceBonus: emptyResonance,
+    };
+  }
+  if (!checkGlobalSaveWriteAccess(state, options.now, '离线采集结算').allowed) {
+    return {
+      valid: false,
+      settled: false,
+      completions: 0,
+      totalOut: 0,
+      resonanceBonus: emptyResonance,
+    };
+  }
+  if (state.activity?.type !== 'gathering') {
+    return {
+      valid: false,
+      settled: false,
+      completions: 0,
+      totalOut: 0,
+      resonanceBonus: emptyResonance,
+    };
+  }
+
+  const gatherActivity = state.activity;
+  const currentActionId = gatherActivity.actionId;
+  const action = GATHERING_ACTIONS.find(
+    (a) => a.id === currentActionId && a.skillId === gatherActivity.skillId
+  );
+  const gatherTargetMap = MAPS[action?.reqMapId ?? state.currentMapId];
+  const gatherMapIdCheck = action?.reqMapId ?? state.currentMapId;
+  const v12GatherAuth =
+    !!action &&
+    checkV12GatheringAccess(state, action).ok &&
+    (!isV12Map(gatherMapIdCheck) ||
+      !isModEnabled(state, 'perfect_zhetian') ||
+      checkV12OperationAuthority(state, 'map_travel', gatherMapIdCheck, options.now).ok);
+  if (
+    !action ||
+    !v12GatherAuth ||
+    (action.modId && !isModEnabled(state, action.modId)) ||
+    gatherTargetMap?.restrictedReference ||
+    gatherTargetMap?.zoneType === 'restricted_reference'
+  ) {
+    return {
+      valid: false,
+      settled: false,
+      completions: 0,
+      totalOut: 0,
+      resonanceBonus: emptyResonance,
+    };
+  }
+
+  let effectiveGatherSec = options.win.durationSec;
+  if (typeof options.maxGatherSec === 'number' && Number.isFinite(options.maxGatherSec)) {
+    effectiveGatherSec = Math.max(0, Math.min(effectiveGatherSec, Math.floor(options.maxGatherSec)));
+  }
+
+  const isOfficialV12Action = isOfficialV12GatheringAction(action);
+  let effectiveBatchStart = options.win.effectiveStart;
+  if (isOfficialV12Action) {
+    const v12GatherWatermark = sanitizeV12GatherResonanceLastSettledAt(
+      state.volume12?.v12GatherResonanceLastSettledAt
+    );
+    effectiveBatchStart = Math.max(options.win.effectiveStart, v12GatherWatermark);
+    const unconsumedV12Sec = Math.max(0, Math.floor((options.now - effectiveBatchStart) / 1000));
+    effectiveGatherSec = Math.min(effectiveGatherSec, unconsumedV12Sec);
+  }
+
+  const masteryLvl = state.mastery[action.id]?.level ?? 1;
+  const mBonus = getMasteryBonuses(masteryLvl);
+  const gBonus = getGatheringSkillBonuses(state.skills[action.skillId]?.level ?? 1);
+  const effectiveDur = Math.max(
+    0.6,
+    action.durationSec / (mBonus.speedMult * (1 + gBonus.speedBonusPct))
+  );
+  const completions = Math.min(
+    MAX_V12_OFFLINE_GATHER_COMPLETIONS,
+    Math.floor(effectiveGatherSec / effectiveDur)
+  );
+  if (completions <= 0 || !Number.isSafeInteger(completions)) {
+    return {
+      valid: true,
+      settled: false,
+      action,
+      completions: 0,
+      totalOut: 0,
+      mBonus,
+      gBonus,
+      resonanceBonus: emptyResonance,
+    };
+  }
+
+  const avgQty = (action.outputQty[0] + action.outputQty[1]) / 2;
+  const totalOut = Math.max(
+    1,
+    Math.round(completions * avgQty * (1 + gBonus.yieldBonusPct) * (1 + mBonus.doubleYieldChance))
+  );
+  if (!Number.isSafeInteger(totalOut) || totalOut <= 0) {
+    return {
+      valid: true,
+      settled: false,
+      action,
+      completions: 0,
+      totalOut: 0,
+      mBonus,
+      gBonus,
+      resonanceBonus: emptyResonance,
+    };
+  }
+
+  const inventorySnapshot = state.inventory.map((entry) => ({
+    ...entry,
+    ...(entry.affixes ? { affixes: entry.affixes.map((af) => ({ ...af })) } : {}),
+  }));
+  const prevCodexItems = Array.isArray(state.codex?.items) ? [...state.codex.items] : undefined;
+  const prevV12 = state.volume12
+    ? {
+        progress: state.volume12.v12GatherResonanceProgress,
+        settledIds: Array.isArray(state.volume12.v12GatherResonanceSettledIds)
+          ? [...state.volume12.v12GatherResonanceSettledIds]
+          : undefined,
+        nextSeq: state.volume12.v12GatherResonanceNextSeq,
+        lastSettledSeq: state.volume12.v12GatherResonanceLastSettledSeq,
+        lastSettledAt: state.volume12.v12GatherResonanceLastSettledAt,
+      }
+    : null;
+
+  const rollbackFullBatch = () => {
+    state.inventory = inventorySnapshot;
+    if (prevCodexItems && state.codex) {
+      state.codex.items = prevCodexItems;
+    }
+    if (state.volume12 && prevV12) {
+      state.volume12.v12GatherResonanceProgress = prevV12.progress;
+      state.volume12.v12GatherResonanceSettledIds = prevV12.settledIds;
+      state.volume12.v12GatherResonanceNextSeq = prevV12.nextSeq;
+      state.volume12.v12GatherResonanceLastSettledSeq = prevV12.lastSettledSeq;
+      state.volume12.v12GatherResonanceLastSettledAt = prevV12.lastSettledAt;
+    }
+  };
+
+  const beforeMainQty = getItemCount(state, action.outputItemId);
+  const mainAdded = addItemToInventory(state, action.outputItemId, totalOut);
+  const afterMainQty = getItemCount(state, action.outputItemId);
+  if (
+    !mainAdded ||
+    !Number.isSafeInteger(beforeMainQty) ||
+    !Number.isSafeInteger(afterMainQty) ||
+    afterMainQty !== beforeMainQty + totalOut
+  ) {
+    rollbackFullBatch();
+    return {
+      valid: true,
+      settled: false,
+      action,
+      completions: 0,
+      totalOut: 0,
+      mBonus,
+      gBonus,
+      resonanceBonus: emptyResonance,
+    };
+  }
+
+  let resonanceBonus = emptyResonance;
+  if (validateV12GatherSettlePermissions(state, action, options.now).ok) {
+    const offlineBatchId = `v12_off_gather_${state.saveId}_${effectiveBatchStart}_${Math.floor(options.now)}_${action.id}`;
+    const res = commitOfflineV12GatherPlanAtomic(state, action, {
+      completions,
+      offlineBatchId,
+      batchEndAt: options.now,
+      now: options.now,
+    });
+    if (!res.ok) {
+      rollbackFullBatch();
+      return {
+        valid: true,
+        settled: false,
+        action,
+        completions: 0,
+        totalOut: 0,
+        mBonus,
+        gBonus,
+        resonanceBonus: emptyResonance,
+      };
+    }
+    resonanceBonus = {
+      triggered: res.triggered,
+      bonusCount: res.bonusCount,
+      itemId: res.itemId,
+      prevProgress: res.prevProgress,
+      nextProgress: res.nextProgress,
+    };
+  }
+
+  return {
+    valid: true,
+    settled: true,
+    action,
+    completions,
+    totalOut,
+    mBonus,
+    gBonus,
+    resonanceBonus,
+  };
+}
 
 /**
  * Statistical offline progress simulation (fast O(1) math, never runs 50k frame ticks).
@@ -87,12 +512,56 @@ export const MAX_OFFLINE_SECONDS = 24 * 60 * 60; // 24 hours cap
 export function calculateAndApplyOfflineProgress(
   state: GameState,
   elapsedSecondsRaw: number,
-  rng: () => number = Math.random
+  options: {
+    now: number;
+    windowStartAt?: number;
+    rng?: () => number;
+  }
 ): OfflineReport | null {
-  if (elapsedSecondsRaw < 10) return null; // Ignore trivial <10s reloads
+  return runWithV12OfflineSettlementContext(state, () =>
+    calculateAndApplyOfflineProgressInternal(state, elapsedSecondsRaw, options)
+  );
+}
 
-  const cappedAt24h = elapsedSecondsRaw > MAX_OFFLINE_SECONDS;
-  const durationSec = Math.min(MAX_OFFLINE_SECONDS, Math.floor(elapsedSecondsRaw));
+function calculateAndApplyOfflineProgressInternal(
+  state: GameState,
+  elapsedSecondsRaw: number,
+  options: {
+    now: number;
+    windowStartAt?: number;
+    rng?: () => number;
+  }
+): OfflineReport | null {
+  if (
+    !options ||
+    !isValidNowTimestamp(options.now) ||
+    options.now > V12_WINDOW_MAX_CREDIBLE_CLOCK_MS
+  ) {
+    return null;
+  }
+  const settlementNow = options.now;
+  const writeGate = checkGlobalSaveWriteAccess(state, settlementNow, '离线历练结算');
+  if (!writeGate.allowed) {
+    return null;
+  }
+  const rng = options.rng ?? Math.random;
+  if (!Number.isFinite(elapsedSecondsRaw) || elapsedSecondsRaw <= 0) {
+    return null;
+  }
+
+  const win = resolveUnifiedOfflineWindow(state, elapsedSecondsRaw, {
+    now: settlementNow,
+    windowStartAt: options.windowStartAt,
+  });
+  if (!win) {
+    return null;
+  }
+  const { effectiveStart, durationSec, cappedAt24h } = win;
+
+  const initialMapId = state.currentMapId;
+  let v12ExposureMapId = initialMapId;
+  let v12ExposureSec = durationSec;
+
   const stats = computeDerivedStats(state);
 
   const skillBefore: Record<string, number> = {};
@@ -118,7 +587,7 @@ export function calculateAndApplyOfflineProgress(
 
   const v11StartCorruption = state.aboveHeavens?.v11Corruption ?? 0;
   const modActiveV11 = isModEnabled(state, 'perfect_zhetian') && Boolean(state.aboveHeavens?.enteredAt);
-  const onV11SafeHub = modActiveV11 && isV11Map(state.currentMapId) && !isV11HazardMap(state.currentMapId);
+  const onV11SafeHub = modActiveV11 && isV11Map(initialMapId) && !isV11HazardMap(initialMapId);
 
   if (state.activity.type === 'cultivating' || state.activity.type === 'idle') {
     if (
@@ -175,22 +644,44 @@ export function calculateAndApplyOfflineProgress(
       }
     }
   } else if (state.activity.type === 'gathering') {
-    const currentActionId = state.activity.actionId;
-    const action = GATHERING_ACTIONS.find((a) => a.id === currentActionId);
+    const gatherActivity = state.activity;
+    const currentActionId = gatherActivity.actionId;
+    const action = GATHERING_ACTIONS.find(
+      (a) => a.id === currentActionId && a.skillId === gatherActivity.skillId
+    );
     const gatherTargetMap = MAPS[action?.reqMapId ?? state.currentMapId];
+    const gatherMapIdCheck = action?.reqMapId ?? state.currentMapId;
+    const v12GatherAuth =
+      !!action &&
+      checkV12GatheringAccess(state, action).ok &&
+      (!isV12Map(gatherMapIdCheck) ||
+        !isModEnabled(state, 'perfect_zhetian') ||
+        checkV12OperationAuthority(state, 'map_travel', gatherMapIdCheck).ok);
     if (
       action &&
+      v12GatherAuth &&
       (!action.modId || isModEnabled(state, action.modId)) &&
       !gatherTargetMap?.restrictedReference &&
       gatherTargetMap?.zoneType !== 'restricted_reference'
     ) {
       activitySummary = `${SKILLS[action.skillId].name}：${action.name}`;
       let effectiveGatherSec = durationSec;
-      const gatherMapId = action.reqMapId ?? state.currentMapId;
+      const gatherMapId = action.reqMapId ?? initialMapId;
       if (modActiveV11 && isV11HazardMap(gatherMapId)) {
         const ratePerSec = computeV11CorruptionRatePerSec(state, gatherMapId);
         const timeToRetreat = computeTimeToCriticalRetreat(v11StartCorruption, ratePerSec);
         effectiveGatherSec = Math.max(0, Math.min(durationSec, Math.floor(timeToRetreat + 1e-9)));
+      }
+      v12ExposureMapId = gatherMapId;
+      v12ExposureSec = effectiveGatherSec;
+
+      const batchRes = executeOfflineGatheringBatchInternal(state, {
+        now: settlementNow,
+        win,
+        maxGatherSec: effectiveGatherSec,
+      });
+
+      if (modActiveV11 && isV11HazardMap(gatherMapId)) {
         const exp = settleV11CorruptionExposure(state, durationSec, gatherMapId, {
           sourceLabel: `离线采集·${action.name}`,
         });
@@ -206,33 +697,36 @@ export function calculateAndApplyOfflineProgress(
           retreatMapName = MAPS[V11_SAFE_HUB_MAP_ID]?.name ?? '上苍·白玉锚界台';
         }
       }
-      const masteryLvl = state.mastery[action.id]?.level ?? 1;
-      const mBonus = getMasteryBonuses(masteryLvl);
-      const gBonus = getGatheringSkillBonuses(state.skills[action.skillId]?.level ?? 1);
-      const effectiveDur = Math.max(
-        0.6,
-        action.durationSec / (mBonus.speedMult * (1 + gBonus.speedBonusPct))
-      );
-      const completions = Math.floor(effectiveGatherSec / effectiveDur);
 
-      if (completions > 0) {
-        const avgQty = (action.outputQty[0] + action.outputQty[1]) / 2;
-        const totalOut = Math.max(
-          1,
-          Math.round(
-            completions * avgQty * (1 + gBonus.yieldBonusPct) * (1 + mBonus.doubleYieldChance)
-          )
-        );
-        addItemToInventory(state, action.outputItemId, totalOut);
+      if (batchRes.settled && batchRes.completions > 0) {
+        const completions = batchRes.completions;
+        const totalOut = batchRes.totalOut;
+        const mBonus = batchRes.mBonus!;
+        const gBonus = batchRes.gBonus!;
+
         recordItem(action.outputItemId, totalOut);
         notifyQuestEvent(state, { type: 'gather', itemId: action.outputItemId, count: totalOut });
 
+        if (
+          batchRes.resonanceBonus.triggered &&
+          batchRes.resonanceBonus.itemId &&
+          batchRes.resonanceBonus.bonusCount > 0
+        ) {
+          recordItem(batchRes.resonanceBonus.itemId, batchRes.resonanceBonus.bonusCount);
+          notifyQuestEvent(state, {
+            type: 'gather',
+            itemId: batchRes.resonanceBonus.itemId,
+            count: batchRes.resonanceBonus.bonusCount,
+          });
+        }
+
+        let rareAddedOffline = 0;
         if (action.rareDrop) {
           const rareCount = Math.floor(
             completions * (action.rareDrop.chance + mBonus.rareDropBonus + gBonus.rareDropBonusPct)
           );
-          if (rareCount > 0) {
-            addItemToInventory(state, action.rareDrop.itemId, rareCount);
+          if (rareCount > 0 && addItemToInventory(state, action.rareDrop.itemId, rareCount)) {
+            rareAddedOffline = rareCount;
             recordItem(action.rareDrop.itemId, rareCount);
             notifyQuestEvent(state, {
               type: 'gather',
@@ -255,12 +749,44 @@ export function calculateAndApplyOfflineProgress(
           completions * action.masteryXpGain
         ).next;
         state.statsTracker.totalGathered += completions;
+
+        if (isOfficialV12GatheringAction(action) && state.volume12) {
+          const prevLedger = state.volume12.v12GatherLedger ?? {
+            totalV12Gathers: 0,
+            mainOutputs: {},
+            byproducts: {},
+            rareDrops: {},
+          };
+          prevLedger.totalV12Gathers = (prevLedger.totalV12Gathers ?? 0) + completions;
+          prevLedger.mainOutputs[action.outputItemId] =
+            (prevLedger.mainOutputs[action.outputItemId] ?? 0) + totalOut;
+          if (
+            batchRes.resonanceBonus.triggered &&
+            batchRes.resonanceBonus.itemId &&
+            batchRes.resonanceBonus.bonusCount > 0
+          ) {
+            prevLedger.byproducts[batchRes.resonanceBonus.itemId] =
+              (prevLedger.byproducts[batchRes.resonanceBonus.itemId] ?? 0) +
+              batchRes.resonanceBonus.bonusCount;
+          }
+          if (rareAddedOffline > 0 && action.rareDrop) {
+            prevLedger.rareDrops[action.rareDrop.itemId] =
+              (prevLedger.rareDrops[action.rareDrop.itemId] ?? 0) + rareAddedOffline;
+          }
+          state.volume12.v12GatherLedger = prevLedger;
+        }
       }
     }
   } else if (state.activity.type === 'crafting') {
     const currentRecipeId = state.activity.recipeId;
     const recipe = CRAFTING_RECIPES.find((r) => r.id === currentRecipeId);
-    if (recipe && (!recipe.modId || isModEnabled(state, recipe.modId))) {
+    const craftSkillLvl = recipe ? (state.skills[recipe.skillId]?.level ?? 1) : 1;
+    if (
+      recipe &&
+      (!recipe.modId || isModEnabled(state, recipe.modId)) &&
+      craftSkillLvl >= recipe.reqLevel &&
+      checkV12RecipeAuthority(state, recipe).ok
+    ) {
       activitySummary = `${SKILLS[recipe.skillId].name}：制作${recipe.name}`;
       const masteryLvl = state.mastery[recipe.id]?.level ?? 1;
       const mBonus = getMasteryBonuses(masteryLvl);
@@ -369,13 +895,66 @@ export function calculateAndApplyOfflineProgress(
   } else if (state.activity.type === 'combat') {
     const combatActivity = state.activity;
     const monster = getDisplayMonster(state, combatActivity.monsterId) ?? MONSTERS[combatActivity.monsterId];
+    let stoppedLegacyCopperCoffin = false;
+    if (
+      isCopperCoffinBossTarget(combatActivity.mapId, combatActivity.monsterId) ||
+      isCopperCoffinBossTarget(undefined, state.combat?.activeMonsterId)
+    ) {
+      const stopRes = abortCopperCoffinInFlightSession(state, V12_C06_COPPER_COFFIN_ONLINE_ONLY_REASON);
+      if (stopRes.stopped) {
+        stoppedLegacyCopperCoffin = true;
+        kills = 0;
+        retreatedSafely = true;
+        retreatReason = V12_C06_COPPER_COFFIN_ONLINE_ONLY_REASON;
+        activitySummary =
+          '【三世铜棺之主】为在线专属四档终极试炼，已安全中止离线活动并释放活动槽，未结算任何奖励';
+      }
+    } else if (
+      isLegacyCopperCoffinTarget(combatActivity.mapId, combatActivity.monsterId, monster?.mapId) ||
+      isLegacyCopperCoffinTarget(undefined, state.combat?.activeMonsterId, undefined)
+    ) {
+      const stopRes = sanitizeLegacyCopperCoffinActivity(state);
+      if (stopRes.stopped) {
+        stoppedLegacyCopperCoffin = true;
+        kills = 0;
+        retreatedSafely = true;
+        retreatReason = V12_C06_COPPER_COFFIN_UNAVAILABLE_REASON;
+        activitySummary = '【三世铜棺之主】属于 C06 铜棺系统（尚未开放），已安全中止旧铜棺离线活动且未结算奖励';
+      }
+    }
     const mapDef = MAPS[combatActivity.mapId];
     const mapUnlocked = Boolean(mapDef && state.unlockedMaps.includes(combatActivity.mapId));
-    const bossCheck = monster ? checkBossAvailability(state, monster) : { available: false };
+    const bossCheck = monster ? checkBossAvailability(state, monster, options.now) : { available: false };
 
+    const isC06OnlineOnlyCombat =
+      Boolean(monster && (monster.isV12C06Entity || isV12C06EntityId(monster.id))) ||
+      isV12C06EntityId(combatActivity.monsterId) ||
+      Boolean(state.combat?.activeMonsterId && isV12C06EntityId(state.combat.activeMonsterId));
+    const isEndgameOnlineOnly =
+      isV12OnlineOnlyEndgameTarget(
+        combatActivity.mapId,
+        combatActivity.monsterId,
+        monster?.mapId
+      ) || isV12OnlineOnlyEndgameTarget(undefined, state.combat?.activeMonsterId, undefined);
+    const activeAltarFinalLocked =
+      isEndgameOnlineOnly ||
+      (combatActivity.mapId === VOLUME12_ALTAR_FINAL_MAP_ID &&
+        Boolean(state.volume12?.altarFinalBattle?.active));
+    const v12CombatAuth =
+      isModEnabled(state, 'perfect_zhetian') &&
+      (isV12Map(combatActivity.mapId) || Boolean(monster?.isV12PlateauEntity)) &&
+      monster
+        ? checkV12OperationAuthority(state, 'map_travel', combatActivity.mapId, options.now).ok &&
+          checkV12OperationAuthority(state, 'boss_combat', monster.id, options.now).ok
+        : true;
     if (
+      state.activity.type === 'combat' &&
       monster &&
       mapUnlocked &&
+      !isC06OnlineOnlyCombat &&
+      !isEndgameOnlineOnly &&
+      !activeAltarFinalLocked &&
+      v12CombatAuth &&
       !mapDef?.restrictedReference &&
       mapDef?.zoneType !== 'restricted_reference' &&
       !monster.isProjectionOnly &&
@@ -386,17 +965,23 @@ export function calculateAndApplyOfflineProgress(
     ) {
       activitySummary = `自动挂机讨伐：${monster.name}`;
       let fightDuration = 1;
+      let combatActualExposureSec = durationSec;
+      v12ExposureMapId = combatActivity.mapId;
       const effRespawnSec = getEffectiveRespawnSec(monster);
       let isSingleClearTarget =
         combatActivity.autoContinue === false ||
         effRespawnSec >= 60;
       let retreatedByV11Corruption = false;
 
-      if (isMultiPhaseMonster(monster)) {
-        // Shared Online/Offline Full Multi-Phase Boss Simulation (Decision Q2 & 6A)
+      if (
+        isMultiPhaseMonster(monster) ||
+        (monster.tier === 'boss' && (isV12C03CombatMechMonster(monster.id) || isV12C04CombatMechMonster(monster.id)))
+      ) {
+        // Shared Online/Offline Full Boss & C03/C04 Mechanism Simulation
         isSingleClearTarget = true;
-        const sim = simulateOfflineMultiPhaseBossEncounter(state, monster, stats, durationSec);
+        const sim = simulateOfflineMultiPhaseBossEncounter(state, monster, stats, durationSec, settlementNow, rng);
         fightDuration = Math.max(1, sim.elapsedSec);
+        combatActualExposureSec = Math.max(0, Math.min(durationSec, sim.elapsedSec));
         if (sim.won) {
           kills = 1;
           activitySummary = `离线多阶段首领讨伐胜利：${monster.name}（历经 ${sim.phasesTriggered} 阶段）`;
@@ -406,9 +991,11 @@ export function calculateAndApplyOfflineProgress(
           retreatedByV11Corruption = true;
           retreatReason = sim.retreatMessage;
           retreatMapName = MAPS[V11_SAFE_HUB_MAP_ID]?.name ?? '上苍·白玉锚界台';
+          v12ExposureSec = combatActualExposureSec;
         } else {
           kills = 0;
           retreatedSafely = true;
+          v12ExposureSec = combatActualExposureSec;
           const retreatTarget = resolveCombatDefeatRetreatTarget(state, combatActivity.mapId);
           retreatReason = `离线挑战多阶段首领【${monster.name}】未能击破防线，已自动安全撤回【${retreatTarget.mapName}】休整。`;
           retreatMapName = retreatTarget.mapName;
@@ -432,6 +1019,7 @@ export function calculateAndApplyOfflineProgress(
 
         const v11WeirdMult = computeV11WeirdDamageMultiplier(stats.v11WeirdDmgBonus ?? 0, monster);
         const v11CorruptMult = monster.isV11WeirdEntity ? (stats.v11CorruptionPenaltyMult ?? 1) : 1;
+        const v12Mech = evaluateV12CombatMechFactor(state, monster);
         const canAutoCast = monster.isV11WeirdEntity || state.settings.autoCastSkills;
         const expectedSkillMult = canAutoCast ? computeExpectedActiveSkillMult(state, stats) : 1.0;
         const v11DmgTakenMult = getV11CorruptionDamageTakenMult(
@@ -507,7 +1095,8 @@ export function calculateAndApplyOfflineProgress(
             stats.activeStyleId === 'five_elements' && elCalc.relation === 'overcome' ? 1.18 : 1.0;
           const baseMitigatedPerHit =
             ((physicalPart + elementalPart) * v11WeirdMult + swordQiPart * v11WeirdMult) *
-            resonanceMult;
+            resonanceMult *
+            v12Mech.offenseMult;
           const coreSwing =
             baseMitigatedPerHit *
             elCalc.multiplier *
@@ -548,7 +1137,8 @@ export function calculateAndApplyOfflineProgress(
         const rawSingleHit =
           Math.max(1, monster.atk - effPlayerDef * monsterDefCoeff) *
           (1 - totalMitigation) *
-          v11DmgTakenMult;
+          v11DmgTakenMult *
+          v12Mech.defenseTakenMult;
         const cappedSingleHit = daoOff ? Math.min(rawSingleHit, daoOff.monsterHitCap) : rawSingleHit;
         const singleMonsterExpectedHit =
           cappedSingleHit * (1 - dodgeChance) * (daoOff ? daoOff.monsterHitTakenMult : 1);
@@ -560,9 +1150,14 @@ export function calculateAndApplyOfflineProgress(
         const counterDpsSteady = counterPerMonsterSwing * effectiveMonsterRate;
         const respawnGap = effRespawnSec > 0 ? Math.max(0.8, effRespawnSec) : 0.8;
 
-        // Track healing consumables cleanly without pre-death resurrection
+        // Track healing consumables cleanly without pre-death resurrection (never auto-consume V12 purification pills)
         const healItems = state.inventory
-          .filter((i) => (ITEMS[i.itemId]?.consumeEffect?.healHp ?? 0) > 0)
+          .filter(
+            (i) =>
+              i.itemId !== 'pill_v12_clear_origin_elixir' &&
+              i.itemId !== 'pill_v12_pure_lotus_dew' &&
+              (ITEMS[i.itemId]?.consumeEffect?.healHp ?? 0) > 0
+          )
           .map((i) => ({
             itemId: i.itemId,
             qty: i.quantity,
@@ -642,16 +1237,36 @@ export function calculateAndApplyOfflineProgress(
           return null;
         };
 
+        const c03RevivalCfg = evaluateV12C03RevivalEffectiveParams(state, monster.id);
         const runDiscreteEncounter = (
           timeBudgetSec: number
         ): { won: boolean; died: boolean; elapsed: number; dmgTaken: number } => {
           let elapsed = 0;
           let monsterHp = monster.hp;
+          let revivesLeft = c03RevivalCfg ? c03RevivalCfg.effectiveMaxRevivals : 0;
+          const reviveHealAmt = c03RevivalCfg
+            ? Math.max(1, Math.min(monster.hp, Math.round(monster.hp * c03RevivalCfg.effectiveHealRatio)))
+            : 0;
+          const recondenseSec = c03RevivalCfg ? c03RevivalCfg.recondenseSec : 0;
           let nextPlayerAtk = playerInterval;
           let nextMonsterAtk = monsterInterval;
           let dmgTaken = 0;
           let events = 0;
           const MAX_EVENTS = 2000;
+
+          const tryHandleLethalRevival = (): 'revived' | 'final_kill' => {
+            if (revivesLeft <= 0) return 'final_kill';
+            revivesLeft -= 1;
+            monsterHp = reviveHealAmt;
+            if (recondenseSec > 0) {
+              const wait = Math.min(recondenseSec, Math.max(0, timeBudgetSec - elapsed));
+              elapsed += wait;
+              nextPlayerAtk += wait;
+              nextMonsterAtk += wait;
+              decayCooldownsAndRegenQi(wait);
+            }
+            return 'revived';
+          };
 
           while (monsterHp > 0 && simHp > 0 && events < MAX_EVENTS) {
             const nextT = Math.min(nextPlayerAtk, nextMonsterAtk);
@@ -689,7 +1304,10 @@ export function calculateAndApplyOfflineProgress(
               }
               monsterHp -= computeSwingExpectedDamage(atkSkillMult, skillEl);
               if (monsterHp <= 0) {
-                return { won: true, died: false, elapsed, dmgTaken };
+                if (tryHandleLethalRevival() === 'final_kill') {
+                  return { won: true, died: false, elapsed, dmgTaken };
+                }
+                if (elapsed >= timeBudgetSec - 1e-9) break;
               }
             } else {
               nextMonsterAtk += monsterInterval;
@@ -702,14 +1320,17 @@ export function calculateAndApplyOfflineProgress(
               if (counterPerMonsterSwing > 0) {
                 monsterHp -= counterPerMonsterSwing;
                 if (monsterHp <= 0) {
-                  return { won: true, died: false, elapsed, dmgTaken };
+                  if (tryHandleLethalRevival() === 'final_kill') {
+                    return { won: true, died: false, elapsed, dmgTaken };
+                  }
+                  if (elapsed >= timeBudgetSec - 1e-9) break;
                 }
               }
             }
             events++;
           }
 
-          if (monsterHp <= 0) {
+          if (monsterHp <= 0 && revivesLeft <= 0) {
             return { won: true, died: false, elapsed, dmgTaken };
           }
           if (simHp <= 0) {
@@ -718,12 +1339,15 @@ export function calculateAndApplyOfflineProgress(
           if (events >= MAX_EVENTS) {
             const remBudget = Math.max(0, timeBudgetSec - elapsed);
             const remEffDps = Math.max(1, playerDpsSteady + counterDpsSteady);
-            const remFightNeed = monsterHp / remEffDps;
+            const remReviveRecondenseSec = revivesLeft * recondenseSec;
+            const remHpPool = monsterHp + revivesLeft * reviveHealAmt;
+            const remFightNeed = remHpPool / remEffDps + remReviveRecondenseSec;
             const remPotPool = simHealRemaining.reduce((s, h) => s + h.qty * h.heal, 0);
             const remSurvPool = simHp + remPotPool;
 
             if (remFightNeed <= remBudget) {
-              const remDmg = monsterDpsSteady * remFightNeed;
+              const remCombatOnlyNeed = remHpPool / remEffDps;
+              const remDmg = monsterDpsSteady * remCombatOnlyNeed;
               if (remDmg >= remSurvPool && monsterDpsSteady > 0) {
                 const deathOffset = remSurvPool / monsterDpsSteady;
                 simHp = 0;
@@ -750,7 +1374,7 @@ export function calculateAndApplyOfflineProgress(
                 dmgTaken: dmgTaken + remDmg,
               };
             } else {
-              const remDmg = monsterDpsSteady * remBudget;
+              const remDmg = monsterDpsSteady * Math.max(0, remBudget - remReviveRecondenseSec);
               if (remDmg >= remSurvPool && monsterDpsSteady > 0) {
                 const deathOffset = remSurvPool / monsterDpsSteady;
                 simHp = 0;
@@ -891,6 +1515,8 @@ export function calculateAndApplyOfflineProgress(
             retreatMapName = MAPS[V11_SAFE_HUB_MAP_ID]?.name ?? '上苍·白玉锚界台';
           }
         }
+        combatActualExposureSec = actualExposureSec;
+        v12ExposureSec = retreatedSafely ? combatActualExposureSec : durationSec;
       }
 
       if (kills > 0) {
@@ -908,7 +1534,8 @@ export function calculateAndApplyOfflineProgress(
           state.codex.monsters[monster.id] = (state.codex.monsters[monster.id] ?? 0) + kills;
         }
 
-        if (monster.tier === 'boss' && !state.defeatedBosses.includes(monster.id)) {
+        const wasFirstOfflineBossDefeat = monster.tier === 'boss' && !state.defeatedBosses.includes(monster.id);
+        if (wasFirstOfflineBossDefeat) {
           state.defeatedBosses.push(monster.id);
           appendLog(state, 'realm', `离线首胜首领【${monster.name}】！破境试炼记录已铭刻。`, 'gold');
         }
@@ -923,7 +1550,7 @@ export function calculateAndApplyOfflineProgress(
 
         if (effRespawnSec > 0) {
           if (!state.bossRespawns) state.bossRespawns = {};
-          state.bossRespawns[monster.id] = Date.now() + effRespawnSec * 1000;
+          state.bossRespawns[monster.id] = options.now + effRespawnSec * 1000;
         }
 
         recordBossCategoryKill(state, monster, kills);
@@ -964,12 +1591,14 @@ export function calculateAndApplyOfflineProgress(
           const totalQty = Math.max(1, Math.round(totalProcs * avgQty));
 
           if (def.stackable) {
-            addItemToInventory(state, d.itemId, totalQty);
-            recordItem(d.itemId, totalQty);
+            if (addItemToInventory(state, d.itemId, totalQty)) {
+              recordItem(d.itemId, totalQty);
+            }
           } else {
             const keep = Math.min(6, totalQty);
-            addItemToInventory(state, d.itemId, keep, { rng });
-            recordItem(d.itemId, keep);
+            if (addItemToInventory(state, d.itemId, keep, { rng })) {
+              recordItem(d.itemId, keep);
+            }
             if (totalQty > keep) {
               const autoSold = (totalQty - keep) * def.sellPrice;
               state.copper += autoSold;
@@ -982,8 +1611,9 @@ export function calculateAndApplyOfflineProgress(
           const bossCategory = resolveBossCategory(monster);
           const marrowId = bossCategory ? BOSS_CATEGORY_TO_MARROW_ID[bossCategory] : undefined;
           if (marrowId && ITEMS[marrowId]) {
-            addItemToInventory(state, marrowId, kills);
-            recordItem(marrowId, kills);
+            if (addItemToInventory(state, marrowId, kills)) {
+              recordItem(marrowId, kills);
+            }
           }
         }
 
@@ -1028,6 +1658,27 @@ export function calculateAndApplyOfflineProgress(
         state.skills.defense = addSkillXp(state.skills.defense, Math.floor(combatSkillXp * 0.45)).next;
         state.skills.internalQi = addSkillXp(state.skills.internalQi, Math.floor(combatSkillXp * 0.3)).next;
 
+        if (
+          monster.isV12PlateauEntity &&
+          kills > 0 &&
+          !isV12OnlineOnlyEndgameTarget(combatActivity.mapId, monster.id, monster.mapId)
+        ) {
+          const offTs = options.now;
+          for (let k = 0; k < Math.min(kills, 10); k++) {
+            const offEvtId = `v12_kill_offline_${monster.id}_${offTs}_${state.statsTracker.totalKills}_${k}`;
+            recordV12CombatVictory(state, monster.id, offTs, {
+              victoryEventId: offEvtId,
+              victorySource: 'offline_combat',
+            });
+            const c05OffRewards = settleV12C05CombatVictoryRewards(state, monster, {
+              now: offTs,
+              wasFirstDefeat: wasFirstOfflineBossDefeat && k === 0,
+              eventId: offEvtId,
+              source: 'offline_combat',
+            });
+            for (const l of c05OffRewards.logs) appendLog(state, 'realm', l, 'gold');
+          }
+        }
         recordCharacterSideQuestKill(state, monster.id, monster.mapId, kills);
         notifyQuestEvent(state, {
           type: 'kill',
@@ -1041,6 +1692,8 @@ export function calculateAndApplyOfflineProgress(
         state.activity = { type: 'idle' };
         state.combat.activeMonsterId = null;
         state.combat.bossPhaseState = undefined;
+        clearV12C04CombatRuntime(state);
+        clearV12C05CombatRuntime(state);
         if (!retreatedByV11Corruption) {
           const retreatTarget = resolveCombatDefeatRetreatTarget(state, combatActivity.mapId);
           if (retreatTarget.isV11SafeHub && !state.unlockedMaps.includes(retreatTarget.mapId)) {
@@ -1061,31 +1714,117 @@ export function calculateAndApplyOfflineProgress(
           state.activity = { type: 'idle' };
           state.combat.activeMonsterId = null;
           state.combat.bossPhaseState = undefined;
+          clearV12C04CombatRuntime(state);
+        clearV12C05CombatRuntime(state);
         }
       }
     } else {
       state.activity = { type: 'idle' };
       state.combat.activeMonsterId = null;
+      state.combat.monsterHp = 0;
+      state.combat.monsterMaxHp = 0;
+      state.combat.respawnTimer = 0;
       state.combat.bossPhaseState = undefined;
-      activitySummary = monster
-        ? `目标【${monster.name}】处于锁定或冷却状态，已自动转为静坐调息`
-        : '原战斗目标已失效，已自动转为静坐调息';
+      clearV12C04CombatRuntime(state);
+        clearV12C05CombatRuntime(state);
+        clearV12C06CombatRuntime(state);
+      state.combat.daoRuntime = undefined;
+      activitySummary = stoppedLegacyCopperCoffin
+        ? activitySummary
+        : isC06OnlineOnlyCombat && monster
+          ? `目标【${monster.name}】属于 C06 净世在线征战目标（离线不可代打，离线成长请使用净世挂机），已自动转为静坐调息`
+          : isEndgameOnlineOnly && monster
+            ? `目标【${monster.name}】属于【XII-24】在线终局战斗（处于锁定或冷却状态，离线不可代打），已自动转为静坐调息`
+            : monster
+              ? `目标【${monster.name}】处于锁定或冷却状态，已自动转为静坐调息`
+              : '原战斗目标已失效，已自动转为静坐调息';
+    }
+  } else if (state.activity.type === 'c06_purification_idle') {
+    const c06IdleRes = settleV12C06PurificationIdleCycles(state, {
+      now: settlementNow,
+      source: 'offline',
+      maxSeconds: MAX_OFFLINE_SECONDS,
+    });
+    if (c06IdleRes.settled) {
+      activitySummary = c06IdleRes.message;
+      if (c06IdleRes.materialsGranted > 0 && c06IdleRes.materialItemId) {
+        itemTotals[c06IdleRes.materialItemId] =
+          (itemTotals[c06IdleRes.materialItemId] ?? 0) + c06IdleRes.materialsGranted;
+      }
+    } else {
+      activitySummary = c06IdleRes.message || '净世挂机离线时长不足 60 秒，暂未结算新周期';
     }
   }
 
   state.statsTracker.totalPlaySeconds += durationSec;
-  tickExplorationTimers(state, durationSec);
+  tickExplorationTimers(state, durationSec, { settledVia: 'offline', now: settlementNow });
+  const v12PrevWatermark =
+    typeof state.volume12?.v12CorruptionLastSettledAt === 'number' &&
+    Number.isFinite(state.volume12.v12CorruptionLastSettledAt) &&
+    state.volume12.v12CorruptionLastSettledAt > 0
+      ? state.volume12.v12CorruptionLastSettledAt
+      : 0;
+  const v12UnconsumedSec =
+    v12PrevWatermark > 0
+      ? Math.min(
+          v12ExposureSec,
+          Math.max(0, (settlementNow - Math.max(effectiveStart, v12PrevWatermark)) / 1000)
+        )
+      : v12ExposureSec;
+  if (
+    isModEnabled(state, 'perfect_zhetian') &&
+    Boolean(state.volume12?.enteredAt) &&
+    isV12Map(v12ExposureMapId) &&
+    v12UnconsumedSec > 0
+  ) {
+    settleV12CorruptionExposure(state, v12UnconsumedSec, v12ExposureMapId, {
+      isOffline: true,
+      now: settlementNow,
+    });
+  }
+  const sanitizedWinWatermark = state.volume12?.altarFinalBattle
+    ? sanitizeV12WindowLastTickAt(state.volume12.altarFinalBattle.windowLastTickAt, {
+        now: settlementNow,
+        strictNowCeiling: true,
+      })
+    : null;
+  if (state.volume12?.altarFinalBattle && sanitizedWinWatermark === null) {
+    state.volume12.altarFinalBattle.windowLastTickAt = null;
+  }
+  const v12WinPrevWatermark = sanitizedWinWatermark ?? 0;
+  const v12UnconsumedWindowSec =
+    v12WinPrevWatermark > 0
+      ? Math.min(
+          durationSec,
+          Math.max(0, (settlementNow - Math.max(effectiveStart, v12WinPrevWatermark)) / 1000)
+        )
+      : durationSec;
+  if (
+    isModEnabled(state, 'perfect_zhetian') &&
+    Boolean(state.volume12?.enteredAt) &&
+    v12ExposureMapId === VOLUME12_ALTAR_FINAL_MAP_ID &&
+    state.volume12?.altarFinalBattle?.active &&
+    v12UnconsumedWindowSec > 0
+  ) {
+    advanceAltarBreakWindow(state, v12UnconsumedWindowSec, {
+      now: settlementNow,
+      isOffline: true,
+      source: 'offline_sim',
+      inActiveBattleOverride: true,
+    });
+  }
   syncUnlockedMaps(state);
   syncQuestProgress(state);
   autoOfferMainQuests(state);
   if (isModEnabled(state, 'perfect_zhetian')) {
     syncAllWorldLore(state);
     syncTenFiendsProgress(state);
+    syncVolume12Progress(state, { now: settlementNow, settledVia: 'offline' });
     refreshVirtualGodFatigue(state);
   }
   checkAndGrantPets(state);
   checkAndGrantAchievements(state);
-  syncLeaderboardPeakCombatPower(state);
+  syncLeaderboardPeakCombatPower(state, undefined, settlementNow);
 
   const skillChanges: OfflineReport['skillChanges'] = [];
   (Object.keys(state.skills) as SkillId[]).forEach((k) => {
@@ -1099,8 +1838,13 @@ export function calculateAndApplyOfflineProgress(
   });
 
   const itemsGained = Object.entries(itemTotals).map(([itemId, count]) => ({ itemId, count }));
+  const prevMetaAt =
+    typeof state.offlineMeta?.lastSettledAt === 'number' &&
+    Number.isFinite(state.offlineMeta.lastSettledAt)
+      ? state.offlineMeta.lastSettledAt
+      : 0;
   state.offlineMeta = {
-    lastSettledAt: Date.now(),
+    lastSettledAt: Math.max(prevMetaAt, settlementNow),
     lastDurationSec: durationSec,
     lastActivitySummary: activitySummary,
   };

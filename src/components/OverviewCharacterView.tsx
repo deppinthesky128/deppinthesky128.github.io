@@ -3,6 +3,7 @@ import { ELEMENT_LABELS, ELEMENTS } from '../game/data/realms';
 import { TitleStatBonus } from '../game/data/titlesData';
 import { formatCompactCn } from '../game/format';
 import { getDisplayMap, getDisplayRealm, getVisibleQuests } from '../game/systems/modSystem';
+import { getEffectiveRealmDisplay } from '../game/systems/v12ScalingSystem';
 import {
   getAttributeAllocateIncrements,
   MAX_SINGLE_BASE_ATTRIBUTE,
@@ -72,6 +73,7 @@ export const OverviewCharacterView: React.FC<OverviewCharacterViewProps> = ({
 }) => {
   const [showUnownedTitles, setShowUnownedTitles] = useState(false);
   const realm = getDisplayRealm(state, state.realmIndex);
+  const realmDisplay = getEffectiveRealmDisplay(state);
   const nextXp = xpForPlayerLevel(state.level);
   const xpPct = Math.min(100, (state.xp / Math.max(1, nextXp)) * 100);
   const currentMap = getDisplayMap(state, state.currentMapId);
@@ -100,7 +102,17 @@ export const OverviewCharacterView: React.FC<OverviewCharacterViewProps> = ({
             </div>
             <h1 className="font-serif-title text-2xl sm:text-3xl font-bold text-[#F5EFE3] mt-1 flex flex-wrap items-baseline gap-2.5">
               <span>{state.playerName}</span>
-              <span className="text-base font-normal text-[#C9A96E]">{realm.fullName}</span>
+              <span className="text-base font-normal text-[#C9A96E]" data-testid="overview-effective-realm">
+                {realmDisplay.fullName}
+              </span>
+              {stats.v12Breakdown?.active && (
+                <span
+                  data-testid="overview-v12-mpanel-badge"
+                  className="text-xs font-num px-2 py-0.5 bg-[#C9A96E]/15 border border-[#C9A96E]/40 text-[#E2C896] rounded-xs"
+                >
+                  高原战力 ×{stats.v12Breakdown.v12Multiplier.toFixed(2)}（境{stats.v12Breakdown.mRealm.toFixed(1)} · 兵{stats.v12Breakdown.mGear.toFixed(1)} · 系{stats.v12Breakdown.mSys.toFixed(2)}）
+                </span>
+              )}
               {titleSummary.activeTitle && (
                 <span
                   data-testid="overview-active-title-badge"
@@ -414,10 +426,10 @@ export const OverviewCharacterView: React.FC<OverviewCharacterViewProps> = ({
                   </div>
                   <p className="text-[11px] text-[#9A9386] leading-relaxed">{def.description}</p>
                   <div className="text-[11px] font-num text-[#E2C896] pt-1">
-                    佩戴属性：{formatTitleBonusText(def.equippedBonuses)}
+                    佩戴属性：{formatTitleBonusText(def.equippedBonuses) || '无（零属性纪念称号）'}
                   </div>
                   <div className="text-[11px] font-num text-[#7EC8A7]">
-                    额外属性 (1/4)：{formatTitleBonusText(passiveBonuses)}
+                    额外属性 (1/4)：{formatTitleBonusText(passiveBonuses) || '无（零属性纪念称号）'}
                   </div>
                 </div>
                 {onEquipTitle && (

@@ -23,6 +23,32 @@ import { addItemToInventory, createUid, getItemCount } from './inventorySystem';
 import { getDisplayMap, isModEnabled, isTechniqueActive } from './modSystem';
 import { countXiCivilizationsAtLeastTier, isSafePlainObject } from './aboveHeavensSystem';
 import {
+  checkGlobalStateMutationAllowed,
+  checkV12OperationAuthority,
+  ensureVolume12State,
+  grantUniqueV12Relic,
+  settleV12QuestRewards,
+  syncVolume12Progress,
+} from './volume12System';
+import {
+  VOLUME12_C03_RUNTIME_NEW_NODES,
+  VOLUME12_C03_RUNTIME_SIDE_QUESTS,
+  VOLUME12_C03_SIDE_QUEST_MAP,
+  getV12C03RuntimeNodeDef,
+  getV12C03RuntimeSideQuestDef,
+  grantUniqueV12C03Relic,
+  tryTriggerV12C03RewardSettlement,
+} from './volume12Content03System';
+import {
+  VOLUME12_C04_RUNTIME_NEW_NODES,
+  VOLUME12_C04_RUNTIME_SIDE_QUESTS,
+  VOLUME12_C04_SIDE_QUEST_MAP,
+  VOLUME12_C04_VALID_PREP_FLAG_SET,
+  getV12C04RuntimeSideQuestDef,
+  grantUniqueV12C04Relic,
+  tryTriggerV12C04RewardSettlement,
+} from './volume12Content04System';
+import {
   addPetXp,
   comparePetXp,
   CURRENT_PET_XP_FORMAT_VERSION,
@@ -100,11 +126,21 @@ export function appendLog(
   state: GameState,
   category: CombatLogEntry['category'],
   message: string,
-  highlight?: CombatLogEntry['highlight']
+  highlight?: CombatLogEntry['highlight'],
+  now?: number
 ): void {
+  const pickTs = (candidate: unknown): number | null =>
+    typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 ? candidate : null;
+  const ts =
+    pickTs(now) ??
+    pickTs(state.volume12?.v12CorruptionLastSettledAt) ??
+    pickTs(state.offlineMeta?.lastSettledAt) ??
+    pickTs(state.lastSavedAt) ??
+    pickTs(state.createdAt) ??
+    Date.now();
   state.logs.unshift({
-    id: createUid('log'),
-    timestamp: Date.now(),
+    id: createUid('log', ts),
+    timestamp: ts,
     category,
     message,
     highlight,
@@ -115,6 +151,9 @@ export function appendLog(
 }
 
 export function grantPlayerXp(state: GameState, amount: number): number {
+  if (!checkGlobalStateMutationAllowed(state, '发放角色经验').allowed) {
+    return 0;
+  }
   if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return 0;
   const { nextLevel, nextXp, levelsGained } = computeBatchPlayerLevelUp(
     state.level,
@@ -306,6 +345,9 @@ export function auditMapCompleteQuestReferences(
 }
 
 export function syncUnlockedMaps(state: GameState): void {
+  if (!checkGlobalStateMutationAllowed(state, '同步已解锁地图').allowed) {
+    return;
+  }
   const modActive = isModEnabled(state, 'perfect_zhetian');
   const completedNodes = state.exploration?.completedNodes ?? [];
   const plotFlags = state.lore?.plotFlags ?? [];
@@ -387,6 +429,9 @@ export function syncUnlockedMaps(state: GameState): void {
 }
 
 export function checkAndGrantAchievements(state: GameState): void {
+  if (!checkGlobalStateMutationAllowed(state, '结算成就奖励').allowed) {
+    return;
+  }
   const tryUnlock = (achId: string, cond: boolean) => {
     if (!cond || state.achievements.includes(achId)) return;
     const def = ACHIEVEMENTS.find((a) => a.id === achId);
@@ -411,6 +456,9 @@ export function checkAndGrantAchievements(state: GameState): void {
 }
 
 export function checkAndGrantPets(state: GameState): void {
+  if (!checkGlobalStateMutationAllowed(state, '收服灵兽').allowed) {
+    return;
+  }
   const grantPet = (petId: string, cond: boolean) => {
     if (!cond || state.pets.owned[petId]) return;
     const def = PETS[petId];
@@ -481,6 +529,14 @@ export interface PetCatchUpResult {
  * overflow XP cleanly via batch BigInt binary search. Strictly idempotent; never grants new kill XP.
  */
 export function catchUpOwnedPetsToPlayerLevel(state: GameState): PetCatchUpResult {
+  if (!checkGlobalStateMutationAllowed(state, '灵兽等级追赶').allowed) {
+    return {
+      playerCap: getPlayerPetMaxLevel(state),
+      petsUpdated: 0,
+      totalLevelsGained: 0,
+      details: [],
+    };
+  }
   const playerCap = getPlayerPetMaxLevel(state);
   const owned = state.pets?.owned;
   if (!owned || typeof owned !== 'object') {
@@ -738,6 +794,10 @@ export function setActivePet(
   state: GameState,
   petId: string | null
 ): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '切换出战灵兽');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   normalizePetsState(state);
   if (petId === null) {
     state.pets.activePetId = null;
@@ -779,6 +839,16 @@ export function grantActivePetXpFromKill(
   playerXpReward?: number | bigint | string,
   killCount = 1
 ): GrantPetXpFromKillResult {
+  const writeGate = checkGlobalStateMutationAllowed(state, '结算灵兽经验');
+  if (!writeGate.allowed) {
+    return {
+      petId: null,
+      xpGained: 0,
+      xpGainedBigInt: 0n,
+      levelsGained: 0,
+      blockedReason: writeGate.status,
+    };
+  }
   const activeId = state.pets?.activePetId;
   if (typeof activeId !== 'string' || activeId.length === 0) {
     return { petId: null, xpGained: 0, xpGainedBigInt: 0n, levelsGained: 0, blockedReason: 'no_active_pet' };
@@ -914,6 +984,14 @@ export function grantActivePetXp(
   monsterXpPerKill: number,
   kills = 1
 ): { petId: string | null; xpGained: number; xpGainedBigInt: bigint; levelsGained: number } {
+  if (!checkGlobalStateMutationAllowed(state, '发放灵兽经验').allowed) {
+    return {
+      petId: null,
+      xpGained: 0,
+      xpGainedBigInt: 0n,
+      levelsGained: 0,
+    };
+  }
   const res = grantActivePetXpFromKill(state, null, monsterXpPerKill, kills);
   return {
     petId: res.petId,
@@ -971,6 +1049,15 @@ export function formatXiCivTierRequirementHint(minCivs: number, minTier: 1 | 2):
   return `至少${minCivs}个文明达到${tierLabel}（${conditionText}）`;
 }
 
+export function resolveQuestDef(questId: string): QuestDefinition | undefined {
+  return (
+    QUESTS.find((q) => q.id === questId) ??
+    getV12C03RuntimeSideQuestDef(questId) ??
+    getV12C04RuntimeSideQuestDef(questId) ??
+    undefined
+  );
+}
+
 export function getQuestAcceptLockHint(state: GameState, q: QuestDefinition): string {
   let hasCivReq = false;
   let rawCivReq: unknown;
@@ -1009,6 +1096,15 @@ export function getQuestAcceptLockHint(state: GameState, q: QuestDefinition): st
   if (!hasAllPlotFlags) {
     return '需先触发前置关键剧情标记';
   }
+  const c03SqLock = VOLUME12_C03_SIDE_QUEST_MAP[q.id];
+  if (c03SqLock) {
+    const completed = state.exploration?.completedNodes ?? [];
+    const missingNode = c03SqLock.acceptConditions.requiredNodes.find((nid) => !completed.includes(nid));
+    if (missingNode) {
+      const nodeDef = EXPLORATION_NODE_MAP[missingNode] ?? getV12C03RuntimeNodeDef(missingNode);
+      return `需先完成前置探索：【${nodeDef?.title ?? missingNode}】`;
+    }
+  }
   const expGate = q.requiredMapExploration;
   if (expGate) {
     if (
@@ -1043,13 +1139,22 @@ export function getQuestAcceptLockHint(state: GameState, q: QuestDefinition): st
       return '需先解锁对应地图后可接取';
     }
   }
+  if (q.id.startsWith('q_v12_') && isModEnabled(state, 'perfect_zhetian')) {
+    const auth = checkV12OperationAuthority(state, 'quest', q.id);
+    if (!auth.ok) {
+      return auth.reason ?? `权限不足：接取该任务需要 ${auth.requiredLevel}`;
+    }
+  }
   return '';
 }
 
 export function canAcceptQuest(state: GameState, questId: string): boolean {
-  const q = QUESTS.find((item) => item.id === questId);
+  const q = resolveQuestDef(questId);
   if (!q) return false;
   if (q.modId && !isModEnabled(state, q.modId)) return false;
+  if (q.id.startsWith('q_v12_') && !checkV12OperationAuthority(state, 'quest', q.id).ok) {
+    return false;
+  }
   if (state.quests[q.id]) return false;
   if (q.prereqQuestId && state.quests[q.prereqQuestId]?.status !== 'claimed') {
     return false;
@@ -1060,6 +1165,13 @@ export function canAcceptQuest(state: GameState, questId: string): boolean {
   if (q.requiredPlotFlags && q.requiredPlotFlags.length > 0) {
     const plotFlags = state.lore?.plotFlags ?? [];
     if (q.requiredPlotFlags.some((flag) => !plotFlags.includes(flag))) {
+      return false;
+    }
+  }
+  const c03Sq = VOLUME12_C03_SIDE_QUEST_MAP[q.id];
+  if (c03Sq) {
+    const completed = state.exploration?.completedNodes ?? [];
+    if (c03Sq.acceptConditions.requiredNodes.some((nid) => !completed.includes(nid))) {
       return false;
     }
   }
@@ -1112,10 +1224,18 @@ export function canAcceptQuest(state: GameState, questId: string): boolean {
 }
 
 export function getAvailableQuests(state: GameState): QuestDefinition[] {
-  return QUESTS.filter((q) => canAcceptQuest(state, q.id));
+  const pool =
+    isModEnabled(state, 'perfect_zhetian') &&
+    (Boolean(state.volume12?.enteredAt) || state.realmIndex >= 29)
+      ? [...QUESTS, ...VOLUME12_C03_RUNTIME_SIDE_QUESTS, ...VOLUME12_C04_RUNTIME_SIDE_QUESTS]
+      : QUESTS;
+  return pool.filter((q) => canAcceptQuest(state, q.id));
 }
 
 export function autoOfferMainQuests(state: GameState): number {
+  if (!checkGlobalStateMutationAllowed(state, '自动接取主线任务').allowed) {
+    return 0;
+  }
   const nextAvailable = getAvailableQuests(state).filter(
     (q) => q.type === 'main' || q.type === 'breakthrough'
   );
@@ -1133,7 +1253,10 @@ export function acceptQuest(
   questId: string,
   options?: { bypassPrereqs?: boolean }
 ): boolean {
-  const def = QUESTS.find((q) => q.id === questId);
+  if (!checkGlobalStateMutationAllowed(state, '接取任务').allowed) {
+    return false;
+  }
+  const def = resolveQuestDef(questId);
   if (!def || state.quests[questId]) return false;
   if (def.modId && !isModEnabled(state, def.modId)) return false;
   if (!options?.bypassPrereqs && !canAcceptQuest(state, questId)) return false;
@@ -1142,6 +1265,22 @@ export function acceptQuest(
     status: 'active',
     progress: def.objectives.map(() => 0),
   };
+  if (VOLUME12_C03_SIDE_QUEST_MAP[questId] && isModEnabled(state, 'perfect_zhetian')) {
+    const v12 = ensureVolume12State(state);
+    if (!v12.c03SideQuests) v12.c03SideQuests = {};
+    v12.c03SideQuests[questId] = {
+      status: 'active',
+      acceptedAt: Date.now(),
+    };
+  }
+  if (VOLUME12_C04_SIDE_QUEST_MAP[questId] && isModEnabled(state, 'perfect_zhetian')) {
+    const v12 = ensureVolume12State(state);
+    if (!v12.c04SideQuests) v12.c04SideQuests = {};
+    v12.c04SideQuests[questId] = {
+      status: 'active',
+      acceptedAt: Date.now(),
+    };
+  }
   syncQuestProgress(state);
   appendLog(state, 'quest', `已接取任务：【${def.title}】`, 'jade');
   return true;
@@ -1164,7 +1303,10 @@ export function getNpcQuestTalkActions(
   if (npc.modId && !isModEnabled(state, npc.modId)) return [];
 
   const actions: NpcQuestTalkActionItem[] = [];
-  for (const q of QUESTS) {
+  const allQuests = isModEnabled(state, 'perfect_zhetian')
+    ? [...QUESTS, ...VOLUME12_C03_RUNTIME_SIDE_QUESTS, ...VOLUME12_C04_RUNTIME_SIDE_QUESTS]
+    : QUESTS;
+  for (const q of allQuests) {
     if (q.modId && !isModEnabled(state, q.modId)) continue;
     const entry = state.quests[q.id];
     if (!entry || entry.status !== 'active') continue;
@@ -1190,6 +1332,14 @@ export function interactNpcForQuest(
   npcId: string,
   questId: string
 ): { ok: boolean; advanced: boolean; message: string; dialogueText?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, 'NPC任务交谈');
+  if (!writeGate.allowed) {
+    return {
+      ok: false,
+      advanced: false,
+      message: writeGate.reason ?? '当前存档处于全局只读终局态。',
+    };
+  }
   const npc = NPCS[npcId];
   if (!npc) {
     return { ok: false, advanced: false, message: '目标人物不存在。' };
@@ -1210,12 +1360,22 @@ export function interactNpcForQuest(
     };
   }
 
-  const def = QUESTS.find((q) => q.id === questId);
+  const def = resolveQuestDef(questId);
   if (!def) {
     return { ok: false, advanced: false, message: '指定任务不存在。' };
   }
   if (def.modId && !isModEnabled(state, def.modId)) {
     return { ok: false, advanced: false, message: '该任务所属 Mod 扩展包尚未启用。' };
+  }
+  if (def.id.startsWith('q_v12_')) {
+    const auth = checkV12OperationAuthority(state, 'quest', def.id);
+    if (!auth.ok) {
+      return {
+        ok: false,
+        advanced: false,
+        message: auth.reason ?? `权限不足：推进该任务交互需要 ${auth.requiredLevel}。`,
+      };
+    }
   }
 
   const entry = state.quests[questId];
@@ -1285,7 +1445,13 @@ export function notifyQuestEvent(
     | { type: 'explore'; nodeId: string }
     | { type: 'puzzle'; puzzleId: string }
 ): void {
-  for (const q of QUESTS) {
+  if (!checkGlobalStateMutationAllowed(state, '推进任务事件').allowed) {
+    return;
+  }
+  const questPool = isModEnabled(state, 'perfect_zhetian')
+    ? [...QUESTS, ...VOLUME12_C03_RUNTIME_SIDE_QUESTS, ...VOLUME12_C04_RUNTIME_SIDE_QUESTS]
+    : QUESTS;
+  for (const q of questPool) {
     if (q.modId && !isModEnabled(state, q.modId)) continue;
     if (event.type === 'talk' && event.questId && q.id !== event.questId) continue;
     const entry = state.quests[q.id];
@@ -1342,15 +1508,41 @@ export function notifyQuestEvent(
 
     if (q.objectives.every((obj, idx) => entry.progress[idx] >= obj.required)) {
       entry.status = 'completed';
+      if (VOLUME12_C03_SIDE_QUEST_MAP[q.id] && isModEnabled(state, 'perfect_zhetian')) {
+        const v12 = ensureVolume12State(state);
+        if (!v12.c03SideQuests) v12.c03SideQuests = {};
+        const prev = v12.c03SideQuests[q.id];
+        v12.c03SideQuests[q.id] = {
+          status: 'completed',
+          acceptedAt: prev?.acceptedAt ?? Date.now(),
+          completedAt: prev?.completedAt ?? Date.now(),
+        };
+      }
+      if (VOLUME12_C04_SIDE_QUEST_MAP[q.id] && isModEnabled(state, 'perfect_zhetian')) {
+        const v12 = ensureVolume12State(state);
+        if (!v12.c04SideQuests) v12.c04SideQuests = {};
+        const prev = v12.c04SideQuests[q.id];
+        v12.c04SideQuests[q.id] = {
+          status: 'completed',
+          acceptedAt: prev?.acceptedAt ?? Date.now(),
+          completedAt: prev?.completedAt ?? Date.now(),
+        };
+      }
       appendLog(state, 'quest', `任务达成：【${q.title}】，可前往领取奖励！`, 'gold');
     }
   }
 }
 
 export function syncQuestProgress(state: GameState): void {
+  if (!checkGlobalStateMutationAllowed(state, '同步任务进度').allowed) {
+    return;
+  }
   const completedNodes = state.exploration?.completedNodes ?? [];
   const puzzles = state.exploration?.puzzles ?? {};
-  for (const q of QUESTS) {
+  const questPool = isModEnabled(state, 'perfect_zhetian')
+    ? [...QUESTS, ...VOLUME12_C03_RUNTIME_SIDE_QUESTS, ...VOLUME12_C04_RUNTIME_SIDE_QUESTS]
+    : QUESTS;
+  for (const q of questPool) {
     if (q.modId && !isModEnabled(state, q.modId)) continue;
     const entry = state.quests[q.id];
     if (!entry || entry.status !== 'active') continue;
@@ -1382,6 +1574,26 @@ export function syncQuestProgress(state: GameState): void {
     });
     if (q.objectives.every((obj, idx) => entry.progress[idx] >= obj.required)) {
       entry.status = 'completed';
+      if (VOLUME12_C03_SIDE_QUEST_MAP[q.id] && isModEnabled(state, 'perfect_zhetian')) {
+        const v12 = ensureVolume12State(state);
+        if (!v12.c03SideQuests) v12.c03SideQuests = {};
+        const prev = v12.c03SideQuests[q.id];
+        v12.c03SideQuests[q.id] = {
+          status: 'completed',
+          acceptedAt: prev?.acceptedAt ?? Date.now(),
+          completedAt: prev?.completedAt ?? Date.now(),
+        };
+      }
+      if (VOLUME12_C04_SIDE_QUEST_MAP[q.id] && isModEnabled(state, 'perfect_zhetian')) {
+        const v12 = ensureVolume12State(state);
+        if (!v12.c04SideQuests) v12.c04SideQuests = {};
+        const prev = v12.c04SideQuests[q.id];
+        v12.c04SideQuests[q.id] = {
+          status: 'completed',
+          acceptedAt: prev?.acceptedAt ?? Date.now(),
+          completedAt: prev?.completedAt ?? Date.now(),
+        };
+      }
     }
   }
 }
@@ -1390,13 +1602,43 @@ export function claimQuestReward(
   state: GameState,
   questId: string
 ): { ok: boolean; reason?: string } {
-  const def = QUESTS.find((q) => q.id === questId);
+  const writeGate = checkGlobalStateMutationAllowed(state, '领取任务奖励');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
+  const def = resolveQuestDef(questId);
   const entry = state.quests[questId];
   if (!def || !entry || entry.status !== 'completed') {
     return { ok: false, reason: '任务尚未完成。' };
   }
   if (def.modId && !isModEnabled(state, def.modId)) {
     return { ok: false, reason: '该任务所属 Mod 扩展包尚未启用，无法领取奖励。' };
+  }
+  if (def.id.startsWith('q_v12_')) {
+    const auth = checkV12OperationAuthority(state, 'quest', def.id);
+    if (!auth.ok) {
+      return { ok: false, reason: auth.reason ?? `权限不足：结算该任务需要 ${auth.requiredLevel}。` };
+    }
+  }
+  const c03Sq = VOLUME12_C03_SIDE_QUEST_MAP[def.id];
+  if (c03Sq) {
+    const settleCheck = tryTriggerV12C03RewardSettlement(state, def.id, {
+      commit: true,
+      payRewards: false,
+    });
+    if (!settleCheck.ok) {
+      return { ok: false, reason: settleCheck.reason };
+    }
+  }
+  const c04Sq = VOLUME12_C04_SIDE_QUEST_MAP[def.id];
+  if (c04Sq) {
+    const settleCheck = tryTriggerV12C04RewardSettlement(state, c04Sq.settlementSourceId, {
+      commit: true,
+      payRewards: false,
+    });
+    if (!settleCheck.ok) {
+      return { ok: false, reason: settleCheck.reason };
+    }
   }
 
   entry.status = 'claimed';
@@ -1486,6 +1728,45 @@ export function claimQuestReward(
   if (r.plotFlags && r.plotFlags.length > 0 && isModEnabled(state, 'perfect_zhetian')) {
     syncAllWorldLore(state);
   }
+  if (def.id.startsWith('q_v12_') && isModEnabled(state, 'perfect_zhetian')) {
+    if (c03Sq) {
+      const v12 = ensureVolume12State(state);
+      if (!v12.c03SideQuests) v12.c03SideQuests = {};
+      const prev = v12.c03SideQuests[def.id];
+      const now = Date.now();
+      v12.c03SideQuests[def.id] = {
+        status: 'claimed',
+        acceptedAt: prev?.acceptedAt ?? now,
+        completedAt: prev?.completedAt ?? now,
+        claimedAt: now,
+        pendingRelicId: c03Sq.rewards.relicId,
+      };
+      grantUniqueV12C03Relic(state, def.id, now);
+    } else if (c04Sq) {
+      const v12 = ensureVolume12State(state);
+      if (!v12.c04SideQuests) v12.c04SideQuests = {};
+      const prev = v12.c04SideQuests[def.id];
+      const now = Date.now();
+      v12.c04SideQuests[def.id] = {
+        status: 'claimed',
+        acceptedAt: prev?.acceptedAt ?? now,
+        completedAt: prev?.completedAt ?? now,
+        claimedAt: now,
+        pendingRelicId: c04Sq.rewards.relicId,
+      };
+      if (VOLUME12_C04_VALID_PREP_FLAG_SET.has(c04Sq.rewards.completionFlag)) {
+        if (!v12.c04PrepFlags) v12.c04PrepFlags = [];
+        if (!v12.c04PrepFlags.includes(c04Sq.rewards.completionFlag)) {
+          v12.c04PrepFlags.push(c04Sq.rewards.completionFlag);
+        }
+      }
+      grantUniqueV12C04Relic(state, def.id, now);
+    } else if (def.type === 'side' && def.id.startsWith('q_v12_side_')) {
+      grantUniqueV12Relic(state, def.id, Date.now());
+    }
+    settleV12QuestRewards(state, def.id);
+    syncVolume12Progress(state);
+  }
   syncUnlockedMaps(state);
   syncQuestProgress(state);
 
@@ -1504,6 +1785,7 @@ export interface QuestDestination {
     | 'map'
     | 'exploration'
     | 'aboveHeavens'
+    | 'volume12'
     | 'chronicle';
   mapId?: string;
   npcId?: string;
@@ -1519,7 +1801,7 @@ export function resolveQuestDestination(
   state: GameState,
   questId: string
 ): QuestDestination | null {
-  const def = QUESTS.find((q) => q.id === questId);
+  const def = resolveQuestDef(questId);
   if (!def || def.objectives.length === 0) return null;
 
   const entry = state.quests[questId];
@@ -1562,8 +1844,33 @@ export function resolveQuestDestination(
       };
     }
     case 'explore':
-    case 'puzzle':
+    case 'puzzle': {
+      const targetNode =
+        EXPLORATION_NODES.find((n) => n.id === obj.targetId || n.puzzleId === obj.targetId) ??
+        VOLUME12_C03_RUNTIME_NEW_NODES.find(
+          (n) => n.id === obj.targetId || n.puzzleId === obj.targetId
+        ) ??
+        VOLUME12_C04_RUNTIME_NEW_NODES.find(
+          (n) => n.id === obj.targetId || n.puzzleId === obj.targetId
+        );
+      if (targetNode) {
+        return {
+          tab: 'exploration',
+          mapId: targetNode.mapId,
+          mapLocked: !state.unlockedMaps.includes(targetNode.mapId),
+          label: `古迹探索 · ${getDisplayMap(state, targetNode.mapId).name}`,
+        };
+      }
+      if (def.requiredMapId) {
+        return {
+          tab: 'exploration',
+          mapId: def.requiredMapId,
+          mapLocked: !state.unlockedMaps.includes(def.requiredMapId),
+          label: `古迹探索 · ${getDisplayMap(state, def.requiredMapId).name}`,
+        };
+      }
       return { tab: 'exploration', label: '古迹探索' };
+    }
     case 'plot_flag': {
       const compareDef = XI_ALL_CLUE_COMPARES.find((c) => c.grantsPlotFlag === obj.targetId);
       if (compareDef) {
@@ -1636,6 +1943,10 @@ export function buyFromNpcShop(
   itemId: string,
   qty = 1
 ): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '商铺购买');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   const npc = NPCS[npcId];
   const entry = npc?.shopItems?.find((s) => s.itemId === itemId);
   if (!npc || !entry) return { ok: false, reason: '商铺暂无此货物。' };
@@ -1663,6 +1974,9 @@ export function buyFromNpcShop(
 }
 
 export function restAtSafeZone(state: GameState): void {
+  if (!checkGlobalStateMutationAllowed(state, '安全区调息').allowed) {
+    return;
+  }
   const stats = computeDerivedStats(state);
   state.currentHp = stats.maxHp;
   state.currentQi = stats.maxQi;
@@ -1670,6 +1984,10 @@ export function restAtSafeZone(state: GameState): void {
 }
 
 export function joinSect(state: GameState, sectId: string): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '拜入宗门');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   const sect = SECTS[sectId];
   if (!sect) return { ok: false, reason: '宗门不存在。' };
   if (state.realmIndex < sect.reqRealmIndex) {
@@ -1689,6 +2007,10 @@ export function joinSect(state: GameState, sectId: string): { ok: boolean; reaso
 }
 
 export function doSectContributionTask(state: GameState): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '宗门差事');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   if (!state.sect.sectId || !SECTS[state.sect.sectId]) {
     return { ok: false, reason: '尚未加入任何宗门。' };
   }
@@ -1714,6 +2036,10 @@ export function buyFromSectShop(
   state: GameState,
   itemId: string
 ): { ok: boolean; reason?: string } {
+  const writeGate = checkGlobalStateMutationAllowed(state, '宗门藏宝阁兑换');
+  if (!writeGate.allowed) {
+    return { ok: false, reason: writeGate.reason };
+  }
   const sect = state.sect.sectId ? SECTS[state.sect.sectId] : undefined;
   if (!sect) return { ok: false, reason: '尚未加入宗门。' };
   const entry = sect.shopItems.find((s) => s.itemId === itemId);

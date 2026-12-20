@@ -1,4 +1,15 @@
+import { simulatePeriodicEncounter } from './combatSystem';
+import { isV12C03CombatMechMonster } from './volume12C03CombatMech';
+import { isV12C04CombatMechMonster } from './volume12C04CombatMech';
+import { applyV12C05PostDamageHooks, isV12C05CombatMechMonster } from './volume12C05CombatMech';
+import {
+  V12_C05_PLATEAU_ID,
+  getV12C05PlateauCondensationReduction,
+  getV12C05PlateauOutputSuppressRatio,
+  getV12C05PlateauShieldHealMults,
+} from './volume12Content05TerminalSystem';
 import { ITEMS } from '../data/items';
+import { isV12OnlineOnlyEndgameTarget } from '../data/volume12WorldData';
 import {
   BossPhaseDefinition,
   BossPhaseRuntimeState,
@@ -20,6 +31,13 @@ import {
   computeV11CorruptionRatePerSec,
   settleV11CorruptionExposure,
 } from './v11CorruptionSystem';
+import {
+  evaluateV12AncestorCounterAttenuation,
+  evaluateV12ChannelBossAttenuation,
+  checkGlobalSaveWriteAccess,
+  evaluateV12CombatMechFactor,
+  V12AncestorCounterAttenuation,
+} from './volume12System';
 
 /**
  * Shared Deterministic Multi-Phase Boss Engine (Online + Offline Unified Core)
@@ -38,20 +56,29 @@ export function getSortedPhases(monster: MonsterDefinition): BossPhaseDefinition
   return [...monster.phases].sort((a, b) => a.phaseIndex - b.phaseIndex);
 }
 
-export function initBossPhaseRuntimeState(monster: MonsterDefinition): BossPhaseRuntimeState {
+export function initBossPhaseRuntimeState(
+  monster: MonsterDefinition,
+  options?: { v12AncestorAttenuation?: V12AncestorCounterAttenuation }
+): BossPhaseRuntimeState {
   const sorted = getSortedPhases(monster);
   const first = sorted[0];
   const initialCooldowns: Record<string, number> = {};
   for (const sk of first?.skills ?? []) {
     initialCooldowns[sk.id] = sk.cooldownSec * 0.5;
   }
+  const shieldMult = options?.v12AncestorAttenuation?.shieldMult ?? 1;
+  const rawShield = first?.shieldHpRatio ? Math.round(monster.hp * first.shieldHpRatio * shieldMult) : 0;
   return {
+    ...(sorted.some(p => p.periodicHeal || p.playerOutputDebuff) && {
+      mechElapsedSec: 0, periodicHealTimerSec: 0,
+      channelTotals: { hpDamage: 0, shieldDamage: 0, periodicHeal: 0, revivalHeal: 0, revivals: 0 },
+    }),
     monsterId: monster.id,
     currentPhaseIndex: first?.phaseIndex ?? 1,
     currentPhaseName: first?.name ?? '阶段一',
     triggeredPhaseIndices: first ? [first.phaseIndex] : [1],
-    shieldHp: first?.shieldHpRatio ? Math.round(monster.hp * first.shieldHpRatio) : 0,
-    shieldMaxHp: first?.shieldHpRatio ? Math.round(monster.hp * first.shieldHpRatio) : 0,
+    shieldHp: rawShield,
+    shieldMaxHp: rawShield,
     invulnerableRemainingSec: first?.invulnerableSec ?? 0,
     bossSkillCooldowns: initialCooldowns,
     lastPhaseBanner: first?.onEnterNarrative,
@@ -96,6 +123,7 @@ export interface PhaseDamageResult {
   enteredPhase?: BossPhaseDefinition;
   phaseNarrative?: string;
   phaseCorruptionBurst: number;
+  c05Logs?: Array<{ message: string; highlight?: 'gold' | 'jade' | 'cinnabar' | 'rare' }>;
 }
 
 /**
@@ -109,7 +137,8 @@ export function applyDamageWithPhaseLocks(
   monster: MonsterDefinition,
   runtime: BossPhaseRuntimeState,
   currentHp: number,
-  rawDamage: number
+  rawDamage: number,
+  options?: { state?: GameState; v12AncestorAttenuation?: V12AncestorCounterAttenuation }
 ): PhaseDamageResult {
   if (runtime.invulnerableRemainingSec > 0) {
     return {
@@ -121,20 +150,69 @@ export function applyDamageWithPhaseLocks(
     };
   }
 
+  const channel = options?.state && runtime.mechElapsedSec !== undefined
+    ? evaluateV12ChannelBossAttenuation(options.state, monster) : undefined;
+  let shieldMult = (options?.v12AncestorAttenuation?.shieldMult ?? 1) * (channel?.shieldMult ?? 1);
+  const dmgReductionMult = (options?.v12AncestorAttenuation?.dmgReductionMult ?? 1) * (channel?.dmgReductionMult ?? 1);
+  let healMult = (options?.v12AncestorAttenuation?.healMult ?? 1) * (channel?.reviveMult ?? 1);
+  if (monster.id === V12_C05_PLATEAU_ID && options?.state) {
+    // WP-D03/D05: four pillar weaken + frozen K08/K09 prep + P1 condensation + P3 suppression
+    const sh = getV12C05PlateauShieldHealMults(options.state);
+    shieldMult *= sh.shieldMult;
+    healMult *= sh.healMult;
+    const condRed = getV12C05PlateauCondensationReduction(options.state);
+    const suppDrop = getV12C05PlateauOutputSuppressRatio(options.state);
+    if (condRed > 0 || suppDrop > 0) {
+      rawDamage = Math.max(1, Math.round(rawDamage * (1 - condRed) * (1 - suppDrop)));
+    }
+  }
+
   const phase = getActiveBossPhaseDef(monster, runtime);
-  const dmgAfterPhaseRes = Math.max(1, Math.round(rawDamage * (1 - (phase?.dmgReductionBonus ?? 0))));
+  const window = phase?.playerOutputDebuff;
+  if (window && (!window.activeWhileShieldOnly || runtime.shieldHp > 0)) {
+    const t = runtime.mechElapsedSec ?? 0;
+    const cycle = window.cycleSec;
+    const duration = Math.max(monster.id === 'v12_boss_four_poles_emperor' ? 3 : 0,
+      window.durationSec * (channel?.debuffDurationMult ?? 1));
+    if (Number.isFinite(cycle) && cycle > 0 && (window.startImmediately || t >= cycle)
+        && t % cycle < duration && Number.isFinite(window.baseDropRatio)) {
+      rawDamage *= 1 - Math.min(1, Math.max(0, window.baseDropRatio * (channel?.debuffMult ?? 1)));
+    }
+  }
+  const dmgAfterPhaseRes = Math.max(
+    1,
+    Math.round(rawDamage * (1 - (phase?.dmgReductionBonus ?? 0) * dmgReductionMult))
+  );
   let remaining = dmgAfterPhaseRes;
   let shieldDamageDealt = 0;
+  let effectiveCurrentHp = currentHp;
 
   if (runtime.shieldHp > 0) {
     shieldDamageDealt = Math.min(runtime.shieldHp, remaining);
     runtime.shieldHp = Math.max(0, runtime.shieldHp - shieldDamageDealt);
     remaining -= shieldDamageDealt;
+    if (runtime.channelTotals) runtime.channelTotals.shieldDamage += shieldDamageDealt;
+    if (
+      monster.id === 'v12_boss_fiend_heavenly_phoenix' &&
+      runtime.currentPhaseIndex === 2 &&
+      runtime.shieldHp <= 0 &&
+      options?.state?.combat.c03Mech &&
+      !options.state.combat.c03Mech.phoenixNirvanaUsed
+    ) {
+      const c03 = options.state.combat.c03Mech;
+      c03.phoenixNirvanaUsed = true;
+      c03.healTriggerCount += 1;
+      const nirvanaRatio = c03.prepSnapshot.individualPrepActive ? 0.15 : 0.2;
+      const healAmt = Math.round(monster.hp * nirvanaRatio);
+      const nextAfterHeal = Math.min(monster.hp, effectiveCurrentHp + healAmt);
+      c03.totalHealAmount += Math.max(0, nextAfterHeal - effectiveCurrentHp);
+      effectiveCurrentHp = nextAfterHeal;
+    }
   }
 
   if (remaining <= 0) {
     return {
-      nextMonsterHp: currentHp,
+      nextMonsterHp: effectiveCurrentHp,
       hpDamageDealt: 0,
       shieldDamageDealt,
       blockedByInvulnerable: false,
@@ -148,7 +226,8 @@ export function applyDamageWithPhaseLocks(
     (p) => !runtime.triggeredPhaseIndices.includes(p.phaseIndex) && p.hpThresholdPct < 1.0
   );
 
-  let nextHp = Math.max(0, currentHp - remaining);
+  let nextHp = Math.max(0, effectiveCurrentHp - remaining);
+  let revivalHeal = 0;
   let enteredPhase: BossPhaseDefinition | undefined;
   let phaseCorruptionBurst = 0;
 
@@ -160,11 +239,42 @@ export function applyDamageWithPhaseLocks(
       }
       runtime.triggeredPhaseIndices.push(nextPhase.phaseIndex);
       runtime.currentPhaseIndex = nextPhase.phaseIndex;
+      if (runtime.periodicHealTimerSec !== undefined) runtime.periodicHealTimerSec = 0;
       runtime.currentPhaseName = nextPhase.name;
-      const newShield = nextPhase.shieldHpRatio ? Math.round(monster.hp * nextPhase.shieldHpRatio) : 0;
+      const newShield = nextPhase.shieldHpRatio
+        ? Math.round(monster.hp * nextPhase.shieldHpRatio * shieldMult)
+        : 0;
       runtime.shieldHp = newShield;
       runtime.shieldMaxHp = newShield;
       runtime.invulnerableRemainingSec = nextPhase.invulnerableSec ?? 0;
+      let plateauAppliedHeal = 0;
+      if (typeof nextPhase.onEnterHealRatio === 'number' && Number.isFinite(nextPhase.onEnterHealRatio) && nextPhase.onEnterHealRatio > 0) {
+        const clampedHealRatio = Math.min(0.35, Math.max(0, nextPhase.onEnterHealRatio));
+        const healAmount = Math.round(monster.hp * clampedHealRatio * healMult);
+        const hpBeforeHeal = nextHp;
+        if (runtime.channelTotals) {
+          revivalHeal = Math.min(monster.hp - nextHp, healAmount);
+          runtime.channelTotals.revivalHeal += revivalHeal;
+          runtime.channelTotals.revivals++;
+        }
+        nextHp = Math.min(monster.hp, nextHp + healAmount);
+        plateauAppliedHeal = Math.max(0, nextHp - hpBeforeHeal);
+      }
+      if (monster.id === V12_C05_PLATEAU_ID && options?.state) {
+        const tm = options.state.combat.c05TerminalMech;
+        if (tm && tm.monsterId === monster.id) {
+          tm.phaseIndex = Math.max(tm.phaseIndex, nextPhase.phaseIndex);
+          tm.shieldTriggersUsed += 1;
+          tm.phaseShieldApplied[nextPhase.phaseIndex] = newShield;
+          if (plateauAppliedHeal > 0) {
+            tm.healTriggersUsed += 1;
+            tm.totalHealAmount += plateauAppliedHeal;
+            tm.totalHealMaxHpRatio = tm.totalHealAmount / Math.max(1, monster.hp);
+            tm.phaseHealApplied[nextPhase.phaseIndex] = plateauAppliedHeal;
+          }
+
+        }
+      }
       for (const sk of nextPhase.skills ?? []) {
         runtime.bossSkillCooldowns[sk.id] = sk.cooldownSec * 0.6;
       }
@@ -176,7 +286,14 @@ export function applyDamageWithPhaseLocks(
     }
   }
 
-  const hpDamageDealt = Math.max(0, currentHp - nextHp);
+  let c05Logs: PhaseDamageResult['c05Logs'];
+  if (options?.state?.combat.c05Mech && options.state.combat.c05Mech.monsterId === monster.id) {
+    const c05Hook = applyV12C05PostDamageHooks(options.state, monster, nextHp, options.state.combat.c05Mech);
+    if (c05Hook.hp !== nextHp) nextHp = c05Hook.hp;
+    if (c05Hook.logs.length > 0) c05Logs = c05Hook.logs;
+  }
+  const hpDamageDealt = Math.max(0, currentHp - nextHp + revivalHeal);
+  if (runtime.channelTotals) runtime.channelTotals.hpDamage += hpDamageDealt;
   return {
     nextMonsterHp: nextHp,
     hpDamageDealt,
@@ -185,7 +302,30 @@ export function applyDamageWithPhaseLocks(
     enteredPhase,
     phaseNarrative: enteredPhase?.onEnterNarrative,
     phaseCorruptionBurst,
+    ...(c05Logs ? { c05Logs } : {}),
   };
+}
+
+// Count whole cycles in constant time. Round the clock, never the duration of a window.
+export function advanceBossMechanics(state: GameState, monster: MonsterDefinition,
+  runtime: BossPhaseRuntimeState, hp: number, dt: number): number {
+  if (runtime.mechElapsedSec === undefined || !Number.isFinite(dt) || dt <= 0 || hp <= 0) return hp;
+  const seconds = (n: number) => Math.round(n * 1e9) / 1e9;
+  const t = seconds(runtime.mechElapsedSec + dt);
+  if (!Number.isFinite(t)) return hp;
+  runtime.mechElapsedSec = t;
+  const heal = getActiveBossPhaseDef(monster, runtime)?.periodicHeal;
+  if (!heal || !Number.isFinite(heal.cycleSec) || heal.cycleSec <= 0 ||
+      !Number.isFinite(heal.hpRatio) || heal.hpRatio <= 0) return hp;
+  const elapsed = seconds((runtime.periodicHealTimerSec ?? 0) + dt);
+  const cycles = Math.floor(elapsed / heal.cycleSec + 1e-10);
+  if (!Number.isSafeInteger(cycles)) return hp;
+  runtime.periodicHealTimerSec = Math.max(0, seconds(elapsed - cycles * heal.cycleSec));
+  if (!cycles) return hp;
+  const mult = evaluateV12ChannelBossAttenuation(state, monster).periodicHealMult;
+  const next = Math.min(monster.hp, hp + cycles * Math.round(monster.hp * heal.hpRatio * mult));
+  if (runtime.channelTotals) runtime.channelTotals.periodicHeal += next - hp;
+  return next;
 }
 
 export interface BossSkillTickResult {
@@ -230,6 +370,7 @@ export interface OfflineMultiPhaseResult {
   elapsedSec: number;
   phasesTriggered: number;
   healingItemsConsumed: number;
+  totals?: BossPhaseRuntimeState['channelTotals'];
   retreatMessage?: string;
 }
 
@@ -245,9 +386,46 @@ export function simulateOfflineMultiPhaseBossEncounter(
   monster: MonsterDefinition,
   stats: DerivedStats,
   maxDurationSec: number,
-  now = Date.now()
+  now = Date.now(),
+  rng: () => number = Math.random
 ): OfflineMultiPhaseResult {
-  const runtime = initBossPhaseRuntimeState(monster);
+  if (
+    isV12OnlineOnlyEndgameTarget(
+      state.activity.type === 'combat' ? state.activity.mapId : undefined,
+      monster.id,
+      monster.mapId
+    )
+  ) {
+    return {
+      won: false,
+      retreatedByHp: false,
+      retreatedByCorruption: false,
+      elapsedSec: 0,
+      phasesTriggered: 0,
+      healingItemsConsumed: 0,
+    };
+  }
+  if (
+    monster.phases?.some(p => p.periodicHeal || p.playerOutputDebuff) ||
+    isV12C03CombatMechMonster(monster.id) ||
+    isV12C04CombatMechMonster(monster.id) ||
+    isV12C05CombatMechMonster(monster.id)
+  ) {
+    if (!checkGlobalSaveWriteAccess(state, now, '周期首领离线结算').allowed) {
+      return { won: false, retreatedByHp: false, retreatedByCorruption: false,
+        elapsedSec: 0, phasesTriggered: 0, healingItemsConsumed: 0 };
+    }
+    const { hp, qi, inventory, v12CorruptionAfter, ...result } = simulatePeriodicEncounter(state, monster, stats, maxDurationSec, now, rng, 'offline');
+    state.currentHp = hp;
+    state.currentQi = qi;
+    state.inventory = inventory;
+    if (typeof v12CorruptionAfter === 'number' && Number.isFinite(v12CorruptionAfter) && state.volume12) {
+      state.volume12.v12Corruption = v12CorruptionAfter;
+    }
+    return result;
+  }
+  const ancestorAttn = evaluateV12AncestorCounterAttenuation(state, monster);
+  const runtime = initBossPhaseRuntimeState(monster, { v12AncestorAttenuation: ancestorAttn });
   let monsterHp = monster.hp;
   let playerHp = Math.max(1, state.currentHp);
   let playerAtkTimer = 0;
@@ -276,7 +454,11 @@ export function simulateOfflineMultiPhaseBossEncounter(
     const threshold = state.combatBuild?.strategy?.healThreshold ?? state.settings.autoEatThreshold ?? 0.5;
     if (playerHp > stats.maxHp * threshold) return false;
     const healItem = state.inventory.find(
-      (i) => i.quantity > 0 && (ITEMS[i.itemId]?.consumeEffect?.healHp ?? 0) > 0
+      (i) =>
+        i.quantity > 0 &&
+        i.itemId !== 'pill_v12_clear_origin_elixir' &&
+        i.itemId !== 'pill_v12_pure_lotus_dew' &&
+        (ITEMS[i.itemId]?.consumeEffect?.healHp ?? 0) > 0
     );
     if (!healItem) return false;
     const healAmt = ITEMS[healItem.itemId]?.consumeEffect?.healHp ?? 0;
@@ -294,6 +476,7 @@ export function simulateOfflineMultiPhaseBossEncounter(
   while (elapsed < simCapSec && monsterHp > 0 && playerHp > 0) {
     const dt = Math.min(stepSec, simCapSec - elapsed);
     elapsed += dt;
+    const v12Mech = evaluateV12CombatMechFactor(state, monster, { bossPhaseRuntime: runtime });
 
     // 1. Ambient V11 corruption exposure during encounter
     if (mapRatePerSec > 0) {
@@ -331,7 +514,8 @@ export function simulateOfflineMultiPhaseBossEncounter(
         1,
         (effStats.atk * sk.dmgMultiplier - effPlayerDef * 0.65) *
           (1 - stats.dmgReduction) *
-          v11DmgTakenMult
+          v11DmgTakenMult *
+          v12Mech.defenseTakenMult
       );
       playerHp = Math.max(0, playerHp - Math.round(rawBossDmg));
       if (sk.corruptionGain && sk.corruptionGain > 0) {
@@ -356,6 +540,7 @@ export function simulateOfflineMultiPhaseBossEncounter(
     playerAtkTimer += dt;
     while (playerAtkTimer >= playerInterval && monsterHp > 0) {
       playerAtkTimer -= playerInterval;
+      const stepMech = evaluateV12CombatMechFactor(state, monster, { bossPhaseRuntime: runtime });
       const physicalPart = Math.max(
         1,
         stats.atk * v11CorruptPenalty * expectedSkillMult - effStats.def * 0.65 * effectiveDefFactor
@@ -363,6 +548,9 @@ export function simulateOfflineMultiPhaseBossEncounter(
       let baseMitigated = physicalPart * v11WeirdMult;
       if (hasSwordQi) {
         baseMitigated += stats.swordQiDmg * (expectedSkillMult > 1.05 ? 1.2 : 1.0) * v11WeirdMult;
+      }
+      if (stepMech.active) {
+        baseMitigated *= stepMech.offenseMult;
       }
       if (stats.waterAdaptBonus > 0) {
         baseMitigated *= 1 + stats.waterAdaptBonus;
@@ -374,7 +562,9 @@ export function simulateOfflineMultiPhaseBossEncounter(
       );
       const compressed = applyV11PhaseDamageCompression(rawHitDmg, monster);
       const hitDmg = Math.max(1, Math.round(applyV11HardMaxHitCap(compressed, monster)));
-      const dmgRes = applyDamageWithPhaseLocks(monster, runtime, monsterHp, hitDmg);
+      const dmgRes = applyDamageWithPhaseLocks(monster, runtime, monsterHp, hitDmg, {
+        v12AncestorAttenuation: ancestorAttn,
+      });
       monsterHp = dmgRes.nextMonsterHp;
 
       if (dmgRes.phaseCorruptionBurst > 0) {
@@ -415,7 +605,11 @@ export function simulateOfflineMultiPhaseBossEncounter(
       const defCoeff = monster.isV11WeirdEntity ? 0.72 : 0.65;
       const dmgPerHit = Math.max(
         1,
-        (effStats.atk - effPlayerDef * defCoeff) * (1 - totalMitigation) * v11DmgTakenMult * hitProb
+        (effStats.atk - effPlayerDef * defCoeff) *
+          (1 - totalMitigation) *
+          v11DmgTakenMult *
+          v12Mech.defenseTakenMult *
+          hitProb
       );
       playerHp = Math.max(0, playerHp - Math.round(dmgPerHit));
       tryAutoHeal();

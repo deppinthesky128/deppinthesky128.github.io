@@ -4,6 +4,13 @@ import {
   XI_ERA_RELICS_META,
 } from '../data/aboveHeavensSystemsData';
 import {
+  cloneVolume12State,
+  getDeterministicStateNow,
+  hasVerifiedV12ClearOriginElixirCrafted,
+  isValidNowTimestamp,
+  sanitizeV12AncestorVictoryEvents,
+} from './volume12System';
+import {
   AboveHeavensState,
   GameState,
   ModPackSaveBucket,
@@ -297,10 +304,11 @@ export function backfillV11CollectionsFromLegacyData(
   itemIds: Iterable<string>,
   completedNodes: readonly string[],
   plotFlags: readonly string[],
-  now = Date.now(),
+  now?: number,
   secretRealmEncounters?: Record<string, number>,
   repeatableCooldowns?: Record<string, number>
 ): void {
+  const resolvedNow = isValidNowTimestamp(now) ? now : 1_700_000_000_000;
   if (!ah.xiEraRelics) ah.xiEraRelics = {};
   if (!ah.xiCrossMapChains) ah.xiCrossMapChains = {};
   if (!ah.xiNormalExplorationRounds) ah.xiNormalExplorationRounds = {};
@@ -312,7 +320,7 @@ export function backfillV11CollectionsFromLegacyData(
         itemId: meta.itemId,
         code: meta.code,
         category: meta.category,
-        acquiredAt: now,
+        acquiredAt: resolvedNow,
         sourceId: 'legacy_backfill',
       };
     }
@@ -329,7 +337,7 @@ export function backfillV11CollectionsFromLegacyData(
         completedStations: Array.from(
           new Set([...(existing?.completedStations ?? []), ...completedStations])
         ),
-        firstCompletedAt: existing?.firstCompletedAt ?? (allDone ? now : undefined),
+        firstCompletedAt: existing?.firstCompletedAt ?? (allDone ? resolvedNow : undefined),
         repeatClears: existing?.repeatClears ?? 0,
       };
     }
@@ -374,9 +382,30 @@ export function backfillV11CollectionsFromLegacyData(
  * - Strictly preserves V9 seaOfRealms.aboveHeavensSealed === true and V10 ultimateAncientLand.aboveHeavensSealed === true!
  * - Safe to invoke on dormant buckets inside state.modSaves as well as active restoration.
  */
-export function migrateModSaveBucket(bucket: ModPackSaveBucket): ModPackSaveBucket {
+export function migrateModSaveBucket(
+  bucket: ModPackSaveBucket,
+  evidence?: {
+    defeatedBosses?: readonly string[];
+    codexMonsterKills?: Readonly<Record<string, number>>;
+    codexItems?: readonly string[];
+    clearOriginElixirCraftedVerified?: boolean;
+    realmIndex?: number;
+    saveId?: string;
+    now?: number;
+  }
+): ModPackSaveBucket {
+  const resolvedNow = isValidNowTimestamp(evidence?.now)
+    ? evidence.now
+    : isValidNowTimestamp(bucket.updatedAt)
+      ? bucket.updatedAt
+      : isValidNowTimestamp(bucket.savedAt)
+        ? bucket.savedAt
+        : 1_700_000_000_000;
   const missingNormalRoundsBeforeClone =
     !bucket.aboveHeavens || bucket.aboveHeavens.xiNormalExplorationRounds === undefined;
+  const safeDefeatedBosses = Array.isArray(evidence?.defeatedBosses)
+    ? evidence.defeatedBosses.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
   const next: ModPackSaveBucket = {
     ...bucket,
     modQuests: { ...(bucket.modQuests ?? {}) },
@@ -402,6 +431,40 @@ export function migrateModSaveBucket(bucket: ModPackSaveBucket): ModPackSaveBuck
   } else {
     next.aboveHeavens = cloneAboveHeavensState(next.aboveHeavens);
   }
+  const combinedCodexItems = Array.from(
+    new Set([
+      ...(next.modCodexItems ?? []),
+      ...(Array.isArray(evidence?.codexItems) ? evidence.codexItems : []),
+    ])
+  );
+  if (next.volume12) {
+    next.volume12 = cloneVolume12State(next.volume12, {
+      saveId: evidence?.saveId,
+      now: resolvedNow,
+      plotFlags: next.lore?.plotFlags,
+      defeatedBosses: safeDefeatedBosses,
+      completedNodes: next.exploration?.completedNodes,
+      solvedPuzzleIds: Object.entries(next.exploration?.puzzles ?? {})
+        .filter(([, rec]) => Boolean(rec?.solved))
+        .map(([pId]) => pId),
+      claimedQuestIds: Object.entries(next.modQuests ?? {})
+        .filter(([, q]) => q?.status === 'claimed' || q?.status === 'completed')
+        .map(([qId]) => qId),
+      codexMonsterKills: evidence?.codexMonsterKills,
+      codexItems: combinedCodexItems,
+      researchTransactions: next.v12ResearchTransactions,
+      hasExplicitResearchTransactions: Array.isArray(next.v12ResearchTransactions),
+      ancestorVictoryEvents: next.v12AncestorVictoryEvents,
+      hasExplicitAncestorVictoryEvents: Array.isArray(next.v12AncestorVictoryEvents),
+      clearOriginElixirCraftedVerified: Boolean(evidence?.clearOriginElixirCraftedVerified),
+      ...(evidence?.realmIndex !== undefined ? { realmIndex: evidence.realmIndex } : {}),
+    });
+    if (Array.isArray(next.v12AncestorVictoryEvents)) {
+      next.v12AncestorVictoryEvents = sanitizeV12AncestorVictoryEvents(
+        next.v12AncestorVictoryEvents
+      );
+    }
+  }
 
   if (next.aboveHeavens) {
     backfillV11CollectionsFromLegacyData(
@@ -409,7 +472,7 @@ export function migrateModSaveBucket(bucket: ModPackSaveBucket): ModPackSaveBuck
       next.modCodexItems ?? [],
       next.exploration?.completedNodes ?? [],
       next.lore?.plotFlags ?? [],
-      Date.now(),
+      resolvedNow,
       missingNormalRoundsBeforeClone ? (next.exploration?.secretRealmEncounters ?? {}) : undefined,
       missingNormalRoundsBeforeClone ? (next.exploration?.repeatableCooldowns ?? {}) : undefined
     );
@@ -429,9 +492,18 @@ export function migrateModSaveBucket(bucket: ModPackSaveBucket): ModPackSaveBuck
 /**
  * Migrates both top-level Mod state and dormant modSaves buckets to CURRENT_MOD_SCHEMA_VERSION (9).
  */
-export function migrateGameStateModSchema(state: GameState): void {
+export function migrateGameStateModSchema(state: GameState, now?: number): void {
+  const resolvedNow = isValidNowTimestamp(now) ? now : getDeterministicStateNow(state);
   if (state.modSaves?.perfect_zhetian) {
-    state.modSaves.perfect_zhetian = migrateModSaveBucket(state.modSaves.perfect_zhetian);
+    state.modSaves.perfect_zhetian = migrateModSaveBucket(state.modSaves.perfect_zhetian, {
+      saveId: state.saveId,
+      now: resolvedNow,
+      defeatedBosses: state.defeatedBosses,
+      codexMonsterKills: state.codex?.monsters,
+      codexItems: state.codex?.items,
+      clearOriginElixirCraftedVerified: hasVerifiedV12ClearOriginElixirCrafted(state),
+      realmIndex: state.realmIndex,
+    });
   }
 
   const modRec = state.modConfig?.installedMods?.perfect_zhetian;
@@ -440,6 +512,29 @@ export function migrateGameStateModSchema(state: GameState): void {
       const missingNormalRoundsBeforeClone =
         !state.aboveHeavens || state.aboveHeavens.xiNormalExplorationRounds === undefined;
       state.aboveHeavens = cloneAboveHeavensState(state.aboveHeavens);
+      if (state.volume12) {
+        state.volume12 = cloneVolume12State(state.volume12, {
+          saveId: state.saveId,
+          now: resolvedNow,
+          plotFlags: state.lore?.plotFlags,
+          defeatedBosses: state.defeatedBosses,
+          completedNodes: state.exploration?.completedNodes,
+          solvedPuzzleIds: Object.entries(state.exploration?.puzzles ?? {})
+            .filter(([, rec]) => Boolean(rec?.solved))
+            .map(([pId]) => pId),
+          claimedQuestIds: Object.entries(state.quests ?? {})
+            .filter(([, q]) => q?.status === 'claimed' || q?.status === 'completed')
+            .map(([qId]) => qId),
+          codexMonsterKills: state.codex?.monsters,
+          codexItems: state.codex?.items,
+          researchTransactions: state.v12ResearchTransactions,
+          hasExplicitResearchTransactions: Array.isArray(state.v12ResearchTransactions),
+          ancestorVictoryEvents: state.v12AncestorVictoryEvents,
+          hasExplicitAncestorVictoryEvents: Array.isArray(state.v12AncestorVictoryEvents),
+          clearOriginElixirCraftedVerified: hasVerifiedV12ClearOriginElixirCrafted(state),
+          realmIndex: state.realmIndex,
+        });
+      }
       const knownIds = new Set<string>([
         ...(state.codex?.items ?? []),
         ...state.inventory.map((it) => it.itemId),
@@ -450,7 +545,7 @@ export function migrateGameStateModSchema(state: GameState): void {
         knownIds,
         state.exploration?.completedNodes ?? [],
         state.lore?.plotFlags ?? [],
-        Date.now(),
+        resolvedNow,
         missingNormalRoundsBeforeClone ? (state.exploration?.secretRealmEncounters ?? {}) : undefined,
         missingNormalRoundsBeforeClone ? (state.exploration?.repeatableCooldowns ?? {}) : undefined
       );

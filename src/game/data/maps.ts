@@ -19,6 +19,12 @@ import {
   VOLUME11_NPCS,
   XI_CH5_ENDGAME_BOSSES,
 } from './aboveHeavensWorldData';
+import {
+  VOLUME12_MAPS,
+  VOLUME12_MONSTERS,
+  VOLUME12_NPCS,
+} from './volume12WorldData';
+import { VOLUME12_C06_MAPS, VOLUME12_C06_MONSTERS } from './volume12Content06FrozenData';
 
 export const TITLE_BG_IMAGE = '/src/assets/images/title_bg_1795761139417.jpg';
 export const BAMBOO_BG_IMAGE = '/src/assets/images/map_bamboo_forest_1795761139688.jpg';
@@ -352,6 +358,8 @@ export const MAPS: Record<string, MapDefinition> = {
   ...VOLUME9_MAPS,
   ...VOLUME10_MAPS,
   ...VOLUME11_MAPS,
+  ...VOLUME12_MAPS,
+  ...VOLUME12_C06_MAPS,
   ...ENDGAME_MAPS,
 };
 
@@ -504,6 +512,7 @@ export const NPCS: Record<string, NpcDefinition> = {
   ...VOLUME9_NPCS,
   ...VOLUME10_NPCS,
   ...VOLUME11_NPCS,
+  ...VOLUME12_NPCS,
 };
 
 const RAW_REGULAR_MONSTERS: Record<string, MonsterDefinition> = {
@@ -1841,6 +1850,8 @@ export const MONSTERS: Record<string, MonsterDefinition> = {
   ...ENDGAME_MONSTERS,
   ...VOLUME11_MONSTERS,
   ...XI_CH5_ENDGAME_BOSSES,
+  ...VOLUME12_MONSTERS,
+  ...VOLUME12_C06_MONSTERS,
 };
 
 export function getMapMonsters(mapId: string): MonsterDefinition[] {

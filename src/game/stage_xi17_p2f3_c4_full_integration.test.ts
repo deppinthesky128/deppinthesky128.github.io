@@ -23,6 +23,11 @@ import {
   VOLUME11_NODES,
   VOLUME11_QUESTS,
 } from './data/aboveHeavensWorldData';
+import {
+  VOLUME12_HISTORICAL_CLUES,
+  VOLUME12_NODES,
+  VOLUME12_QUESTS,
+} from './data/volume12WorldData';
 import { EXPLORATION_NODE_MAP, EXPLORATION_NODES } from './data/explorationData';
 import { MAPS } from './data/maps';
 import { REALMS } from './data/realms';
@@ -114,7 +119,7 @@ afterEach(() => {
 });
 
 function createFullIntegrationState(name = '全卷终验道君'): GameState {
-  const state = createInitialGameState(name, 1_780_000_000_000);
+  const state = createInitialGameState(name, { now: 1_780_000_000_000 });
   state.stage = 'immortal';
   state.realmIndex = 29;
   state.cultivationXp = 1e22;
@@ -267,11 +272,14 @@ describe('Stage XI-17-P2-F3-C4: Volume 11 Full Integration & Final Regression Ga
     assert.equal(VOLUME11_FORMAL_MAP_IDS.includes(XI_M17_MAP_ID as never), false);
 
     assert.equal(VOLUME11_QUESTS.length, 67);
-    assert.equal(QUESTS.length, 128);
+    assert.equal(QUESTS.filter((q) => !q.id.startsWith('q_v12_')).length, 128);
+    assert.equal(QUESTS.length, 128 + VOLUME12_QUESTS.length);
     assert.equal(VOLUME11_NODES.length, 250);
-    assert.equal(EXPLORATION_NODES.length, 607);
+    assert.equal(EXPLORATION_NODES.filter((n) => !n.id.startsWith('node_v12_')).length, 607);
+    assert.equal(EXPLORATION_NODES.length, 607 + VOLUME12_NODES.length);
     assert.equal(VOLUME11_HISTORICAL_CLUES.length, 118);
-    assert.equal(HISTORICAL_CLUES.length, 198);
+    assert.equal(HISTORICAL_CLUES.filter((c) => !c.id.startsWith('clue_v12_')).length, 198);
+    assert.equal(HISTORICAL_CLUES.length, 198 + VOLUME12_HISTORICAL_CLUES.length);
 
     const mainByChapter = [1, 2, 3, 4, 5].map(
       (ch) => VOLUME11_QUESTS.filter((q) => q.type === 'main' && q.chapter === ch).length
@@ -694,19 +702,19 @@ describe('Stage XI-17-P2-F3-C4: Volume 11 Full Integration & Final Regression Ga
     assert.equal(diag.every((d) => d.passed), true, `Diagnostics failed: ${JSON.stringify(diag.filter((d) => !d.passed))}`);
 
     // 6-slot isolation & WDCS1 encrypted roundtrip
-    assert.equal(trySaveGameToSlot('slot_1', state).ok, true);
-    const slot2Fresh = createInitialGameState('二号隔离槽', 1_780_000_100_000);
-    assert.equal(trySaveGameToSlot('slot_2', slot2Fresh).ok, true);
+    assert.equal(trySaveGameToSlot('slot_1', state, { now: Date.now() }).ok, true);
+    const slot2Fresh = createInitialGameState('二号隔离槽', { now: 1_780_000_100_000 });
+    assert.equal(trySaveGameToSlot('slot_2', slot2Fresh, { now: Date.now() }).ok, true);
 
-    const exported = exportEncryptedSave(state);
-    const imported = importEncryptedSave(exported);
+    const exported = exportEncryptedSave(state, Date.now());
+    const imported = importEncryptedSave(exported, Date.now());
     assert.equal(imported.ok, true, `WDCS1 import failed: ${imported.ok ? '' : imported.reason}`);
     assert.ok(imported.state);
     migrateGameStateModSchema(imported.state);
     assert.equal(getXiEraRelicCollectionSummary(imported.state).totalOwned, 54);
     assert.equal(imported.state.exploration?.completedNodes.filter((id) => /^node_xi_h\d+/.test(id)).length, 48);
 
-    const loadedSlot2 = loadSaveSlot('slot_2');
+    const loadedSlot2 = loadSaveSlot('slot_2', Date.now());
     assert.equal(loadedSlot2.ok, true);
     assert.ok(loadedSlot2.ok && loadedSlot2.state);
     assert.equal(loadedSlot2.state.aboveHeavens, undefined);

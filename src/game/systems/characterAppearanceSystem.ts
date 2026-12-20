@@ -58,6 +58,17 @@ import {
   CURRENT_MOD_SCHEMA_VERSION,
   migrateModSaveBucket,
 } from './modSaveMigration';
+import {
+  checkGlobalStateMutationAllowed,
+  cloneVolume12State,
+  getDeterministicStateNow,
+  hasVerifiedV12ClearOriginElixirCrafted,
+  hasVerifiedV12ClearOriginElixirCraftedFromParts,
+  isValidNowTimestamp,
+  sanitizeV12AncestorVictoryEvents,
+  sanitizeV12ResearchTransactions,
+  syncVolume12Progress,
+} from './volume12System';
 
 export function createInitialWorldLoreState(): WorldLoreState {
   return {
@@ -78,7 +89,13 @@ export function createInitialWorldLoreState(): WorldLoreState {
 /**
  * Snapshots Mod-specific state into state.modSaves[modId] so base save & mod save stay separated.
  */
-export function snapshotModSaveBucket(state: GameState, modId: ModPackId): ModPackSaveBucket {
+export function snapshotModSaveBucket(
+  state: GameState,
+  modId: ModPackId,
+  now?: number
+): ModPackSaveBucket {
+  const resolvedNow =
+    now !== undefined && isValidNowTimestamp(now) ? now : getDeterministicStateNow(state);
   const modQuestIds = new Set(QUESTS.filter((q) => q.modId === modId).map((q) => q.id));
   const modQuests: Record<string, QuestStateEntry> = {};
   for (const [qid, qp] of Object.entries(state.quests)) {
@@ -121,8 +138,8 @@ export function snapshotModSaveBucket(state: GameState, modId: ModPackId): ModPa
     modId,
     modVersion: MOD_PACKS[modId].version,
     schemaVersion: CURRENT_MOD_SCHEMA_VERSION,
-    savedAt: Date.now(),
-    updatedAt: Date.now(),
+    savedAt: resolvedNow,
+    updatedAt: resolvedNow,
     lore: JSON.parse(JSON.stringify(state.lore ?? createInitialWorldLoreState())),
     exploration: JSON.parse(JSON.stringify(state.exploration ?? createInitialExplorationState())),
     tenFiends: cloneTenFiendsState(state.tenFiends),
@@ -135,6 +152,31 @@ export function snapshotModSaveBucket(state: GameState, modId: ModPackId): ModPa
     seaOfRealms: cloneSeaOfRealmsState(state.seaOfRealms),
     ultimateAncientLand: cloneUltimateAncientLandState(state.ultimateAncientLand),
     aboveHeavens: state.aboveHeavens ? cloneAboveHeavensState(state.aboveHeavens) : undefined,
+    volume12: state.volume12
+      ? cloneVolume12State(state.volume12, {
+          saveId: state.saveId,
+          now: resolvedNow,
+          plotFlags: state.lore?.plotFlags,
+          defeatedBosses: state.defeatedBosses,
+          completedNodes: state.exploration?.completedNodes,
+          solvedPuzzleIds: Object.entries(state.exploration?.puzzles ?? {})
+            .filter(([, rec]) => Boolean(rec?.solved))
+            .map(([pId]) => pId),
+          claimedQuestIds: Object.entries(state.quests ?? {})
+            .filter(([, q]) => q?.status === 'claimed' || q?.status === 'completed')
+            .map(([qId]) => qId),
+          codexMonsterKills: state.codex?.monsters,
+          codexItems: Array.from(new Set([...(state.codex?.items ?? []), ...modCodexItems])),
+          researchTransactions: state.v12ResearchTransactions,
+          hasExplicitResearchTransactions: Array.isArray(state.v12ResearchTransactions),
+          ancestorVictoryEvents: state.v12AncestorVictoryEvents,
+          hasExplicitAncestorVictoryEvents: Array.isArray(state.v12AncestorVictoryEvents),
+          clearOriginElixirCraftedVerified: hasVerifiedV12ClearOriginElixirCrafted(state),
+          realmIndex: state.realmIndex,
+        })
+      : undefined,
+    v12ResearchTransactions: sanitizeV12ResearchTransactions(state.v12ResearchTransactions),
+    v12AncestorVictoryEvents: sanitizeV12AncestorVictoryEvents(state.v12AncestorVictoryEvents),
     modQuests,
     pityCounters: modPityCounters,
     modTalents,
@@ -152,6 +194,9 @@ export function snapshotModSaveBucket(state: GameState, modId: ModPackId): ModPa
  * Master synchronization hook called after breakthroughs, boss kills, and save loads.
  */
 export function syncAllWorldLore(state: GameState): void {
+  if (!checkGlobalStateMutationAllowed(state, '同步纪元古史进度').allowed) {
+    return;
+  }
   if (!isModEnabled(state, 'perfect_zhetian')) {
     syncUnlockedMaps(state);
     return;
@@ -169,6 +214,7 @@ export function syncAllWorldLore(state: GameState): void {
   syncImmortalDomainProgress(state);
   syncSeaOfRealmsProgress(state);
   syncUltimateAncientLandProgress(state);
+  syncVolume12Progress(state);
   syncUnlockedMaps(state);
   syncQuestProgress(state);
   snapshotModSaveBucket(state, 'perfect_zhetian');
@@ -185,8 +231,16 @@ export function toggleModPack(
   state: GameState,
   modId: ModPackId,
   enabled: boolean,
-  options?: { bypassRealmLock?: boolean }
+  options?: { bypassRealmLock?: boolean; now?: number }
 ): { ok: boolean; message: string } {
+  const resolvedNow =
+    options?.now !== undefined && isValidNowTimestamp(options.now)
+      ? options.now
+      : getDeterministicStateNow(state);
+  const writeGate = checkGlobalStateMutationAllowed(state, '切换 Mod 扩展包', resolvedNow);
+  if (!writeGate.allowed) {
+    return { ok: false, message: writeGate.reason ?? '当前存档处于全局只读终局态。' };
+  }
   const def = MOD_PACKS[modId];
   if (!def) {
     return { ok: false, message: '未找到对应的 Mod 扩展包。' };
@@ -211,7 +265,7 @@ export function toggleModPack(
         perfect_zhetian: {
           enabled: false,
           version: def.version,
-          lastToggledAt: Date.now(),
+          lastToggledAt: resolvedNow,
           realmFreeze: { status: 'unfrozen' },
         },
       },
@@ -236,7 +290,7 @@ export function toggleModPack(
           ...(existingFreeze ?? {}),
           status: enabled ? ('frozen_enabled' as const) : ('frozen_disabled' as const),
           frozenAtRealmIndex: existingFreeze?.frozenAtRealmIndex ?? state.realmIndex,
-          frozenAtTimestamp: existingFreeze?.frozenAtTimestamp ?? Date.now(),
+          frozenAtTimestamp: existingFreeze?.frozenAtTimestamp ?? resolvedNow,
         }
       : existingFreeze;
 
@@ -248,7 +302,7 @@ export function toggleModPack(
         enabled,
         version: def.version,
         schemaVersion: CURRENT_MOD_SCHEMA_VERSION,
-        lastToggledAt: Date.now(),
+        lastToggledAt: resolvedNow,
         realmFreeze: nextFreeze,
       };
     }
@@ -257,7 +311,7 @@ export function toggleModPack(
 
   if (!enabled) {
     // 1. Snapshot all Mod progress before disabling
-    snapshotModSaveBucket(state, modId);
+    snapshotModSaveBucket(state, modId, resolvedNow);
 
     // 2. Flip Mod flags OFF
     state.settings.enabledMods[modId] = false;
@@ -265,17 +319,28 @@ export function toggleModPack(
       enabled: false,
       version: def.version,
       schemaVersion: CURRENT_MOD_SCHEMA_VERSION,
-      lastToggledAt: Date.now(),
+      lastToggledAt: resolvedNow,
       ...(nextFreeze ? { realmFreeze: nextFreeze } : {}),
     };
     delete state.aboveHeavens;
+    delete state.volume12;
+    delete state.v12ResearchTransactions;
+    delete state.v12AncestorVictoryEvents;
 
     // 3. Sanitize Mod-only active map / quests / pityCounters / combat / gathering / crafting timers
     const curMap = MAPS[state.currentMapId];
     if (curMap?.modId === modId) {
       state.currentMapId = 'novice_village';
     }
-    state.unlockedMaps = state.unlockedMaps.filter((mId) => MAPS[mId]?.modId !== modId);
+    state.unlockedMaps = state.unlockedMaps.filter(
+      (mId) =>
+        MAPS[mId]?.modId !== modId &&
+        !(
+          modId === 'perfect_zhetian' &&
+          mId === 'endgame_beyond_jidao_domain' &&
+          !(state.defeatedBosses ?? []).includes('end_jidao_10')
+        )
+    );
     if (state.codex && Array.isArray(state.codex.items)) {
       state.codex.items = state.codex.items.filter((itemId) => ITEMS[itemId]?.modId !== modId);
     }
@@ -328,7 +393,7 @@ export function toggleModPack(
     const vanillaStats = computeDerivedStats(state);
     state.currentHp = Math.min(state.currentHp, vanillaStats.maxHp);
     state.currentQi = Math.min(state.currentQi, vanillaStats.maxQi);
-    state.lastSavedAt = Date.now();
+    state.lastSavedAt = resolvedNow;
     syncUnlockedMaps(state);
 
     const msg = `已停用 Mod 扩展包：【${def.name}】${stoppedModActivity ? '（已安全中止扩展挂机活动）' : ''}，已切回纯净原版。所有 Mod 物品、探索、解谜与人物进度均已安全封存！`;
@@ -342,12 +407,22 @@ export function toggleModPack(
     enabled: true,
     version: def.version,
     schemaVersion: CURRENT_MOD_SCHEMA_VERSION,
-    lastToggledAt: Date.now(),
+    lastToggledAt: resolvedNow,
     ...(nextFreeze ? { realmFreeze: nextFreeze } : {}),
   };
 
   const rawBucket = state.modSaves[modId];
-  const bucket = rawBucket ? migrateModSaveBucket(rawBucket) : undefined;
+  const bucket = rawBucket
+    ? migrateModSaveBucket(rawBucket, {
+        saveId: state.saveId,
+        now: resolvedNow,
+        defeatedBosses: state.defeatedBosses,
+        codexMonsterKills: state.codex?.monsters,
+        codexItems: state.codex?.items,
+        clearOriginElixirCraftedVerified: hasVerifiedV12ClearOriginElixirCrafted(state),
+        realmIndex: state.realmIndex,
+      })
+    : undefined;
   if (bucket) {
     state.modSaves[modId] = bucket;
     state.lore = JSON.parse(JSON.stringify(bucket.lore));
@@ -380,6 +455,38 @@ export function toggleModPack(
       state.ultimateAncientLand = cloneUltimateAncientLandState(bucket.ultimateAncientLand);
     }
     state.aboveHeavens = cloneAboveHeavensState(bucket.aboveHeavens);
+    state.v12ResearchTransactions = sanitizeV12ResearchTransactions(
+      bucket.v12ResearchTransactions
+    );
+    state.v12AncestorVictoryEvents = sanitizeV12AncestorVictoryEvents(
+      bucket.v12AncestorVictoryEvents
+    );
+    if (bucket.volume12) {
+      const combinedCodexItems = Array.from(
+        new Set([...(state.codex?.items ?? []), ...(bucket.modCodexItems ?? [])])
+      );
+      state.volume12 = cloneVolume12State(bucket.volume12, {
+        saveId: state.saveId,
+        now: resolvedNow,
+        plotFlags: bucket.lore?.plotFlags,
+        defeatedBosses: state.defeatedBosses,
+        completedNodes: bucket.exploration?.completedNodes,
+        solvedPuzzleIds: Object.entries(bucket.exploration?.puzzles ?? {})
+          .filter(([, rec]) => Boolean(rec?.solved))
+          .map(([pId]) => pId),
+        claimedQuestIds: Object.entries(bucket.modQuests ?? {})
+          .filter(([, q]) => q?.status === 'claimed' || q?.status === 'completed')
+          .map(([qId]) => qId),
+        codexMonsterKills: state.codex?.monsters,
+        codexItems: combinedCodexItems,
+        researchTransactions: state.v12ResearchTransactions,
+        hasExplicitResearchTransactions: Array.isArray(bucket.v12ResearchTransactions),
+        ancestorVictoryEvents: state.v12AncestorVictoryEvents,
+        hasExplicitAncestorVictoryEvents: Array.isArray(bucket.v12AncestorVictoryEvents),
+        clearOriginElixirCraftedVerified: hasVerifiedV12ClearOriginElixirCrafted(state),
+        realmIndex: state.realmIndex,
+      });
+    }
     if (!state.pityCounters) state.pityCounters = {};
     for (const [key, count] of Object.entries(bucket.pityCounters ?? {})) {
       const monsterId = key.split(':')[0];
@@ -426,7 +533,7 @@ export function toggleModPack(
     acceptQuest(state, 'q_mod_v1_0_relic', { bypassPrereqs: true });
   }
 
-  state.lastSavedAt = Date.now();
+  state.lastSavedAt = resolvedNow;
   syncAllWorldLore(state);
 
   const msg = bucket

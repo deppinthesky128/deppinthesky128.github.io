@@ -1,3 +1,5 @@
+import type { Volume12C03ActivationStage } from '../types';
+
 export interface TitleStatBonus {
   /** Attack % bonus (e.g. 0.08 = +8%) */
   atkPct?: number;
@@ -18,15 +20,30 @@ export interface TitleStatBonus {
 }
 
 export interface TitleDefinition {
+  /** Optional canonical title id for entitlement-keyed titles (existing catalog titles stay keyed by display name). */
+  id?: string;
   name: string;
   tier: 'common' | 'rare' | 'epic' | 'legendary' | 'mythic';
   source: string;
   description: string;
   /** Full stats active while equipped; passive collection bonus is automatically 1/4 (25%) of these values */
   equippedBonuses: TitleStatBonus;
+  /** Stage boundary when a formally registered title is still dormant in the current build. */
+  pendingActivationStage?: Volume12C03ActivationStage;
 }
 
 export const TITLE_PASSIVE_RATIO = 0.25; // 额外属性 = 佩戴属性的 1/4
+/** Canonical id/name for the zero-attribute three-channel total-collection memorial title. */
+export const V12_THREE_CHANNELS_TITLE_ID = 'title_v12_three_channels_origin';
+export const V12_THREE_CHANNELS_TITLE_NAME = '三道溯源者';
+export const V12_C03_ETERNAL_WITNESS_TITLE_ID = 'title_v12_c03_eternal_witness';
+export const V12_C03_ETERNAL_WITNESS_TITLE_NAME = '万古见证者';
+export const V12_C03_SEVERING_SEEKER_TITLE_ID = 'title_v12_c03_severing_seeker';
+export const V12_C03_SEVERING_SEEKER_TITLE_NAME = '断界问道者';
+export const V12_C04_EMPEROR_TRACER_TITLE_ID = 'title_v12_c04_emperor_tracer';
+export const V12_C04_EMPEROR_TRACER_TITLE_NAME = '万帝寻踪者';
+export const V12_C04_PLATEAU_KNOWER_TITLE_ID = 'title_v12_c04_plateau_knower';
+export const V12_C04_PLATEAU_KNOWER_TITLE_NAME = '高原知命者';
 
 export const TITLE_CATALOG: Record<string, TitleDefinition> = {
   '北海踏浪·鲲鹏传人': {
@@ -245,6 +262,44 @@ export const TITLE_CATALOG: Record<string, TitleDefinition> = {
     source: '第九卷 · 界海补给兑换',
     description: '驾舟横渡残界星海，寻遍古纪元遗泽。',
     equippedBonuses: { atkPct: 0.14, defPct: 0.14, dodgeRate: 0.04 },
+  },
+  '三道溯源者': {
+    id: V12_THREE_CHANNELS_TITLE_ID,
+    name: '三道溯源者',
+    tier: 'legendary',
+    source: '第十二卷 · 三通道总收藏（集齐9件纪元遗物并完成总收藏结算）',
+    description: '遍历魂河、天帝葬坑与四极浮土，集齐九件纪元遗物，追溯三条古老通道的隐秘源流。零属性纪念称号。',
+    equippedBonuses: {},
+  },
+  '万古见证者': {
+    id: V12_C03_ETERNAL_WITNESS_TITLE_ID,
+    name: '万古见证者',
+    tier: 'legendary',
+    source: '第十二卷 · 万古纪元遗珍收藏（集齐外围8件纪元遗物并结算成就【万古皆祭】）',
+    description: '你见证了被大祭反复抹去的诸纪元，也记住了那些不曾熄灭的灯火。零属性纪念称号。',
+    equippedBonuses: {},
+  },
+  '断界问道者': {
+    id: V12_C03_SEVERING_SEEKER_TITLE_ID,
+    name: '断界问道者',
+    tier: 'legendary',
+    source: '第十二卷 · 堕道法则遗珍收藏（集齐缓冲6件纪元遗物并结算成就【大道不屈】）',
+    description: '在十凶堕化与祭道蜕变之间，你以自身道则寻到一条不借原初物质的路。零属性纪念称号。',
+    equippedBonuses: {},
+  },
+  '万帝寻踪者': {
+    name: '万帝寻踪者',
+    tier: 'legendary',
+    source: '第十二卷 · 核心五图遗物收藏（集齐 8 件 CONTENT-04 核心遗物且完成黑暗石殿群十殿亲随章节挑战）',
+    description: '集齐 8 件 CONTENT-04 核心遗物且完成黑暗石殿群十殿亲随章节挑战（零属性纪念称号）。',
+    equippedBonuses: {},
+  },
+  '高原知命者': {
+    name: '高原知命者',
+    tier: 'legendary',
+    source: '第十二卷 · 核心五图遗物收藏（集齐全部 12 件 CONTENT-04 核心遗物）',
+    description: '集齐全部 12 件 CONTENT-04 核心遗物（零属性纪念称号）。',
+    equippedBonuses: {},
   },
   '堤坝跨越先行者': {
     name: '堤坝跨越先行者',
