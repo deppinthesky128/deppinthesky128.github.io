@@ -36,6 +36,9 @@ import { SeaOfRealmsView } from './components/SeaOfRealmsView';
 import { UltimateAncientLandView } from './components/UltimateAncientLandView';
 import { AboveHeavensView } from './components/AboveHeavensView';
 import { Volume12View } from './components/Volume12View';
+import { canAutoSaveOverwriteV13State } from './game/volume13';
+import { APP_VERSION_LABEL } from './game/version';
+const Volume13Root = React.lazy(() => import('./components/volume13/Volume13Root'));
 import { isV12C06MapId } from './game/data/volume12Content06FrozenData';
 import {
   acceptV12C06Quest,
@@ -432,6 +435,7 @@ type NavTab =
   | 'ultimateAncientLand'
   | 'aboveHeavens'
   | 'volume12'
+  | 'volume13'
   | 'combat'
   | 'cultivation'
   | 'talents'
@@ -461,6 +465,7 @@ const MOD_ONLY_TABS: ReadonlySet<NavTab> = new Set<NavTab>([
   'ultimateAncientLand',
   'aboveHeavens',
   'volume12',
+  'volume13',
 ]);
 
 const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string }[] = [
@@ -478,6 +483,7 @@ const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string }[] = [
   { id: 'ultimateAncientLand', label: '终极古地', shortLabel: '古地' },
   { id: 'aboveHeavens', label: '上苍之上', shortLabel: '上苍' },
   { id: 'volume12', label: '诡异高原', shortLabel: '高原' },
+  { id: 'volume13', label: '超脱诸世', shortLabel: '超脱' },
   { id: 'combat', label: '挂机战斗', shortLabel: '战斗' },
   { id: 'cultivation', label: '境界修炼', shortLabel: '修炼' },
   { id: 'talents', label: '天赋神通', shortLabel: '神通' },
@@ -664,6 +670,13 @@ export default function App() {
         return {
           ok: false,
           reason: 'guard_blocked_reset_transaction_in_progress',
+          blockedByGuard: true,
+        };
+      }
+      if (!canAutoSaveOverwriteV13State(st.volume13).allowed) {
+        return {
+          ok: false,
+          reason: 'guard_blocked_v13_commit_unknown',
           blockedByGuard: true,
         };
       }
@@ -3321,7 +3334,7 @@ export default function App() {
     : 0;
 
   return (
-    <div className="min-h-screen lg:h-screen w-full bg-[#0C0E12] text-[#ECE6D9] ink-grain flex flex-col lg:grid lg:grid-cols-[216px_1fr_312px] lg:overflow-hidden">
+    <div className="min-h-screen lg:h-screen w-full max-w-full overflow-x-hidden bg-[#0C0E12] text-[#ECE6D9] ink-grain flex flex-col lg:grid lg:grid-cols-[216px_1fr_312px] lg:overflow-hidden">
       {/* Mobile Top Compact Status Bar (<= 56px, well within 15% mobile cap) */}
       <div className="lg:hidden sticky top-0 z-30 h-13 px-3 bg-[#11141A] border-b border-[#C9A96E]/20 flex items-center justify-between gap-2">
         <div className="min-w-0">
@@ -3333,7 +3346,7 @@ export default function App() {
             {gameState.playerName} · {effectiveRealm.isR29V12Active ? effectiveRealm.fullName : currentRealm.majorName}
           </div>
           <div className="font-num text-[11px] text-[#A8A090]">
-            HP {formatCompactCn(Math.round(gameState.currentHp))}/{formatCompactCn(stats.maxHp)} · 铜 {formatCompactCn(gameState.copper)}
+            HP {formatCompactCn(Math.round(gameState.currentHp))}/{formatCompactCn(stats.maxHp)} · 铜 {formatCompactCn(gameState.copper)} · <span data-testid="mobile-version-badge">{APP_VERSION_LABEL}</span>
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -3374,8 +3387,9 @@ export default function App() {
       >
         <div className="px-4 py-4 border-b border-[#E8E2D5]/8">
           <div className="flex items-center justify-between gap-2">
-            <div className="font-serif-title text-lg font-bold tracking-wider text-[#E2C896]">
-              武道长生录
+            <div className="font-serif-title text-lg font-bold tracking-wider text-[#E2C896] flex items-baseline gap-1.5">
+              <span>武道长生录</span>
+              <span data-testid="app-version-badge" className="text-[10px] font-num font-normal text-[#8E8677]">{APP_VERSION_LABEL}</span>
             </div>
             {activeSlotId && (
               <span
@@ -4961,6 +4975,30 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'volume13' && pzModEnabled && (
+          <React.Suspense fallback={<div className="p-6 text-sm text-[#E2C896]">正在加载【超脱诸世】模块…</div>}>
+            <Volume13Root
+              hostState={gameState}
+              slotId={activeSlotId}
+              v13State={gameState.volume13}
+              onCommitHostState={(nextHost, feedback) => {
+                mutateGame((d) => {
+                  Object.assign(d, nextHost);
+                  persistIfFormal(d);
+                });
+                showToast(feedback.message);
+              }}
+              onCommitV13State={(nextV13, feedback) => {
+                mutateGame((d) => {
+                  d.volume13 = nextV13;
+                  persistIfFormal(d);
+                });
+                showToast(feedback.message);
+              }}
+            />
+          </React.Suspense>
+        )}
+
         {activeTab === 'combat' && (
           <CombatView
             state={gameState}
@@ -5258,8 +5296,8 @@ export default function App() {
 
       {/* Mobile More Modules Sheet */}
       {mobileMenuOpen && (
-        <div className="lg:hidden fixed inset-0 z-40 bg-black/75 flex items-end">
-          <div className="w-full bg-[#14171D] border-t border-[#C9A96E]/30 p-4 space-y-3">
+        <div className="lg:hidden fixed inset-0 z-50 bg-black/75 flex items-end">
+          <div className="w-full max-h-[82vh] overflow-y-auto bg-[#14171D] border-t border-[#C9A96E]/30 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <span className="font-serif-title text-sm font-bold text-[#E2C896]">全部江湖系统</span>
               <button
@@ -5296,7 +5334,7 @@ export default function App() {
       {/* Mobile Bottom Navigation Bar (height 56px, touch targets >= 44px) */}
       <nav
         aria-label="移动端快捷导航"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-[#11141A] border-t border-[#C9A96E]/20 grid grid-cols-5"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-[#11141A] border-t border-[#C9A96E]/20 grid grid-cols-5"
       >
         {(
           [
